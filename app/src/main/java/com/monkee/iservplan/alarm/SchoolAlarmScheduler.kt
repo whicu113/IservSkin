@@ -2,6 +2,7 @@ package com.monkee.iservplan.alarm
 
 import android.Manifest
 import android.app.AlarmManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Log
@@ -39,6 +41,7 @@ object SchoolAlarmScheduler {
     private const val REQUEST_CODE_TEST_ALARM = 4104
     private const val REQUEST_CODE_BREAK_NOTIFY = 4105
     private const val REQUEST_CODE_BREAK_EXPIRE = 4106
+    private const val REQUEST_CODE_MORNING_SYNC = 4107
 
     private const val STATUS_CHANNEL_ID = "iservplan_alarm_status_channel"
     private const val STATUS_NOTIFICATION_ID = 4110
@@ -49,6 +52,7 @@ object SchoolAlarmScheduler {
     const val ACTION_EVENING_CHECK = "com.monkee.iservplan.alarm.EVENING_CHECK"
     const val ACTION_BREAK_NOTIFY = "com.monkee.iservplan.alarm.BREAK_NOTIFY"
     const val ACTION_BREAK_EXPIRE = "com.monkee.iservplan.alarm.BREAK_EXPIRE"
+    const val ACTION_MORNING_SYNC = "com.monkee.iservplan.alarm.MORNING_SYNC"
     const val EXTRA_SCHOOL_START = "extra_school_start"
     const val EXTRA_COURSE = "extra_course"
     const val EXTRA_ROOM = "extra_room"
@@ -71,6 +75,33 @@ object SchoolAlarmScheduler {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         return alarmManager.canScheduleExactAlarms()
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return manager.canUseFullScreenIntent()
+    }
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    fun buildFullScreenIntentSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+        } else {
+            buildExactAlarmSettingsIntent(context)
+        }
+    }
+
+    fun buildIgnoreBatteryOptimizationsIntent(context: Context): Intent {
+        return Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+        }
     }
 
     fun isAlarmArmedInSystem(context: Context): Boolean {
@@ -109,9 +140,11 @@ object SchoolAlarmScheduler {
         now: LocalDateTime = LocalDateTime.now()
     ): AlarmSyncState {
         val lessons = lessonsOverride ?: prefsManager.getCachedWeeklyLessons()
+        BackgroundSyncManager.syncPeriodicSchedule(context, prefsManager)
         if (!prefsManager.alarmEnabled) {
             cancelAlarm(context)
             cancelEveningCheck(context)
+            cancelMorningSync(context)
             return AlarmSyncState.Disabled
         }
 
@@ -124,11 +157,13 @@ object SchoolAlarmScheduler {
         )
         if (plan == null) {
             cancelAlarm(context)
+            cancelMorningSync(context)
             return AlarmSyncState.NoUpcomingLesson
         }
 
         if (!canScheduleExactAlarms(context)) {
             cancelAlarm(context)
+            cancelMorningSync(context)
             return AlarmSyncState.NeedsExactAlarmPermission(plan)
         }
 
@@ -142,6 +177,7 @@ object SchoolAlarmScheduler {
             room = plan.room,
             dayName = plan.dayName
         )
+        scheduleMorningPreAlarmSync(context, plan.wakeEpochMillis)
 
         val verified = isAlarmArmedInSystem(context)
         Log.i(
@@ -242,6 +278,7 @@ object SchoolAlarmScheduler {
 
         val builder = NotificationCompat.Builder(context, STATUS_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openAppPending)
 
@@ -482,6 +519,7 @@ object SchoolAlarmScheduler {
         lessonsOverride: List<Lesson>? = null,
         now: LocalDateTime = LocalDateTime.now()
     ): PlanParser.BreakReminderPlan? {
+        BackgroundSyncManager.syncPeriodicSchedule(context, prefsManager)
         if (!prefsManager.breakNotificationsEnabled) {
             cancelBreakReminder(context)
             return null
@@ -601,6 +639,7 @@ object SchoolAlarmScheduler {
             .setContentTitle("$statusPrefix$nextCourse$roomPart")
             .setContentText("Beginn um $nextStart Uhr · verschwindet nach 5 Min. automatisch")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
             .setTimeoutAfter(timeoutMs)
@@ -610,7 +649,14 @@ object SchoolAlarmScheduler {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(BREAK_NOTIFICATION_ID, notification)
 
-        // Backup explicit cancel + arm the following break of the day right after expiration
+        // Immediately arm the following break too (so even if expire is delayed, chaining never stops)
+        syncBreakReminder(
+            context = context,
+            prefsManager = prefsManager,
+            now = LocalDateTime.now().plusMinutes(1)
+        )
+
+        // Backup explicit cancel right at 5m after class start
         val expireIntent = buildBreakExpirePendingIntent(
             context = context,
             flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -618,6 +664,38 @@ object SchoolAlarmScheduler {
         if (expireIntent != null) {
             scheduleExactOrIdle(context, effectiveCancelAt, expireIntent)
         }
+    }
+
+    private fun scheduleMorningPreAlarmSync(context: Context, wakeEpochMillis: Long) {
+        val syncAtMillis = wakeEpochMillis - 40 * 60_000L
+        if (syncAtMillis <= System.currentTimeMillis() + 2 * 60_000L) {
+            cancelMorningSync(context)
+            return
+        }
+        val pi = buildMorningSyncPendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        scheduleExactOrIdle(context, syncAtMillis, pi)
+        Log.i(TAG, "Scheduled pre-alarm morning plan refresh 40m before wake")
+    }
+
+    fun cancelMorningSync(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        buildMorningSyncPendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.let {
+            alarmManager.cancel(it)
+            it.cancel()
+        }
+    }
+
+    private fun buildMorningSyncPendingIntent(context: Context, flags: Int): PendingIntent? {
+        val intent = Intent(context, SchoolAlarmReceiver::class.java).apply {
+            action = ACTION_MORNING_SYNC
+        }
+        return PendingIntent.getBroadcast(context, REQUEST_CODE_MORNING_SYNC, intent, flags)
     }
 
     fun handleBreakExpired(context: Context, prefsManager: PrefsManager) {
@@ -685,6 +763,7 @@ object SchoolAlarmScheduler {
         if (manager.getNotificationChannel(channelId) != null) return
         val channel = NotificationChannel(channelId, name, importance).apply {
             this.description = description
+            this.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         manager.createNotificationChannel(channel)
     }

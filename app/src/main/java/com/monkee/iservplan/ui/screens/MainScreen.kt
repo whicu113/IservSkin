@@ -56,6 +56,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.monkee.iservplan.alarm.BackgroundSyncManager
 import com.monkee.iservplan.alarm.SchoolAlarmScheduler
 import com.monkee.iservplan.data.JsInjector
 import com.monkee.iservplan.data.PlanParser
@@ -807,6 +808,22 @@ fun MainScreen(
         val breakPreview = remember(effectiveLessons, nextBreakPlan) {
             nextBreakPlan ?: PlanParser.calculateNextBreakNotification(effectiveLessons)
         }
+        val bgSyncLabel = remember(
+            prefsManager.lastBackgroundSyncMillis,
+            prefsManager.lastBackgroundSyncStatus
+        ) {
+            val status = prefsManager.lastBackgroundSyncStatus
+            val ts = prefsManager.lastBackgroundSyncMillis
+            if (ts <= 0L || status.isBlank()) {
+                "Noch nicht gelaufen"
+            } else {
+                val timeStr = java.time.Instant.ofEpochMilli(ts)
+                    .atZone(java.time.ZoneId.systemDefault())
+                    .toLocalTime()
+                    .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                "$timeStr Uhr · $status"
+            }
+        }
 
         SettingsSheet(
             darkMode = darkMode,
@@ -822,6 +839,9 @@ fun MainScreen(
             nextBreakPlan = breakPreview,
             cachedLessonCount = effectiveLessons.size,
             exactAlarmsAllowed = SchoolAlarmScheduler.canScheduleExactAlarms(context),
+            fullScreenAllowed = SchoolAlarmScheduler.canUseFullScreenIntent(context),
+            batteryUnrestricted = SchoolAlarmScheduler.isIgnoringBatteryOptimizations(context),
+            lastBgSyncLabel = bgSyncLabel,
             onDarkModeChange = {
                 darkMode = it
                 prefsManager.darkModeSkin = it
@@ -877,6 +897,11 @@ fun MainScreen(
                     } else {
                         updateBreakConfig(true, null)
                     }
+                    if (!SchoolAlarmScheduler.canScheduleExactAlarms(context)) {
+                        exactAlarmLauncher.launch(
+                            SchoolAlarmScheduler.buildExactAlarmSettingsIntent(context)
+                        )
+                    }
                 } else {
                     updateBreakConfig(false, null)
                 }
@@ -885,6 +910,29 @@ fun MainScreen(
                 exactAlarmLauncher.launch(
                     SchoolAlarmScheduler.buildExactAlarmSettingsIntent(context)
                 )
+            },
+            onRequestFullScreenPermission = {
+                try {
+                    exactAlarmLauncher.launch(
+                        SchoolAlarmScheduler.buildFullScreenIntentSettingsIntent(context)
+                    )
+                } catch (_: Exception) {
+                }
+            },
+            onRequestBatteryUnrestricted = {
+                try {
+                    exactAlarmLauncher.launch(
+                        SchoolAlarmScheduler.buildIgnoreBatteryOptimizationsIntent(context)
+                    )
+                } catch (_: Exception) {
+                }
+            },
+            onTriggerBackgroundSync = {
+                BackgroundSyncManager.enqueueImmediateSync(context)
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar("Hintergrund-Sync geplant (läuft per WorkManager)")
+                }
             },
             onOpenSystemClock = { plan ->
                 try {
@@ -1500,6 +1548,9 @@ private fun SettingsSheet(
     nextBreakPlan: PlanParser.BreakReminderPlan?,
     cachedLessonCount: Int,
     exactAlarmsAllowed: Boolean,
+    fullScreenAllowed: Boolean,
+    batteryUnrestricted: Boolean,
+    lastBgSyncLabel: String,
     onDarkModeChange: (Boolean) -> Unit,
     onHideNavChange: (Boolean) -> Unit,
     onAutoNavChange: (Boolean) -> Unit,
@@ -1508,6 +1559,9 @@ private fun SettingsSheet(
     onEveningNoticeChange: (Boolean, Int) -> Unit,
     onBreakToggle: (Boolean) -> Unit,
     onRequestExactAlarmPermission: () -> Unit,
+    onRequestFullScreenPermission: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+    onTriggerBackgroundSync: () -> Unit,
     onOpenSystemClock: (PlanParser.WakeAlarmPlan) -> Unit,
     onTestRingAlarm: () -> Unit,
     onSendStatusNotificationNow: () -> Unit,
@@ -1802,6 +1856,68 @@ private fun SettingsSheet(
                         onCheckedChange = onBreakToggle
                     )
 
+                    if (alarmEnabled || breakNotificationsEnabled) {
+                        val allBgReady = exactAlarmsAllowed && batteryUnrestricted && (!alarmEnabled || fullScreenAllowed)
+                        if (allBgReady) {
+                            Row(
+                                modifier = Modifier.padding(start = 34.dp, top = AppSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AppStatusPill(
+                                    label = "Hintergrund & Sperrbildschirm bereit",
+                                    color = StatusNormal,
+                                    icon = Icons.Rounded.Verified
+                                )
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.height(AppSpacing.xs))
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(AppRadius.md),
+                                color = StatusSubstitution.copy(alpha = 0.10f),
+                                border = BorderStroke(AppSizes.borderThin, StatusSubstitution.copy(alpha = 0.45f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(AppSpacing.md),
+                                    verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                                ) {
+                                    Text(
+                                        text = "Für zuverlässigen Betrieb im gesperrten Zustand:",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = StatusSubstitution
+                                    )
+                                    if (!exactAlarmsAllowed) {
+                                        OutlinedButton(
+                                            onClick = onRequestExactAlarmPermission,
+                                            shape = RoundedCornerShape(AppRadius.sm),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Exakte Alarme erlauben")
+                                        }
+                                    }
+                                    if (alarmEnabled && !fullScreenAllowed) {
+                                        OutlinedButton(
+                                            onClick = onRequestFullScreenPermission,
+                                            shape = RoundedCornerShape(AppRadius.sm),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Vollbild-Wecker über Sperrbildschirm erlauben")
+                                        }
+                                    }
+                                    if (!batteryUnrestricted) {
+                                        OutlinedButton(
+                                            onClick = onRequestBatteryUnrestricted,
+                                            shape = RoundedCornerShape(AppRadius.sm),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Akku-Optimierung deaktivieren (Uneingeschränkt)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(AppSpacing.md))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(AppSpacing.lg))
@@ -1945,6 +2061,18 @@ private fun SettingsSheet(
                                 value = if (exactAlarmsAllowed) "Ja" else "Nein"
                             )
                             DebugStatRow(
+                                label = "Sperrbildschirm-Vollbild",
+                                value = if (fullScreenAllowed) "Ja" else "Nein"
+                            )
+                            DebugStatRow(
+                                label = "Akku uneingeschränkt",
+                                value = if (batteryUnrestricted) "Ja" else "Nein"
+                            )
+                            DebugStatRow(
+                                label = "Letzter Hintergrund-Sync",
+                                value = lastBgSyncLabel
+                            )
+                            DebugStatRow(
                                 label = "System-Wecker aktiv",
                                 value = if (alarmEnabled && verifiedInSystem) "Ja" else "Nein"
                             )
@@ -2037,13 +2165,49 @@ private fun SettingsSheet(
                         Text("Pausen-Erinnerung jetzt testen", style = MaterialTheme.typography.titleSmall)
                     }
 
-                    if (!exactAlarmsAllowed) {
+                    Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+                    OutlinedButton(
+                        onClick = onTriggerBackgroundSync,
+                        shape = RoundedCornerShape(AppRadius.md),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(AppSizes.buttonHeight)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = null,
+                            modifier = Modifier.size(AppSizes.iconMedium)
+                        )
+                        Spacer(modifier = Modifier.width(AppSpacing.sm))
+                        Text("Hintergrund-Plan-Sync jetzt starten", style = MaterialTheme.typography.titleSmall)
+                    }
+
+                    if (!exactAlarmsAllowed || !fullScreenAllowed || !batteryUnrestricted) {
                         Spacer(modifier = Modifier.height(AppSpacing.sm))
-                        TextButton(
-                            onClick = onRequestExactAlarmPermission,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("System-Berechtigung „Exakte Alarme“ öffnen")
+                        if (!exactAlarmsAllowed) {
+                            TextButton(
+                                onClick = onRequestExactAlarmPermission,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("System-Berechtigung „Exakte Alarme“ öffnen")
+                            }
+                        }
+                        if (!fullScreenAllowed) {
+                            TextButton(
+                                onClick = onRequestFullScreenPermission,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Sperrbildschirm-Vollbild für Wecker erlauben")
+                            }
+                        }
+                        if (!batteryUnrestricted) {
+                            TextButton(
+                                onClick = onRequestBatteryUnrestricted,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Akku-Optimierung aufheben")
+                            }
                         }
                     }
                 }

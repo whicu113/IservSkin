@@ -122,6 +122,14 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_BREAK_NOTIFICATIONS, false)
         set(value) = prefs.edit().putBoolean(KEY_BREAK_NOTIFICATIONS, value).apply()
 
+    var lastBackgroundSyncMillis: Long
+        get() = prefs.getLong(KEY_LAST_BG_SYNC_MILLIS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_BG_SYNC_MILLIS, value).apply()
+
+    var lastBackgroundSyncStatus: String
+        get() = prefs.getString(KEY_LAST_BG_SYNC_STATUS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_LAST_BG_SYNC_STATUS, value).apply()
+
     var cachedWeeklyLessonsJson: String
         get() = prefs.getString(KEY_CACHED_LESSONS, "[]") ?: "[]"
         set(value) = prefs.edit().putString(KEY_CACHED_LESSONS, value).apply()
@@ -160,6 +168,8 @@ class PrefsManager(context: Context) {
         private const val KEY_ALARM_EVENING_HOUR = "alarm_evening_hour"
         private const val KEY_ALARM_EVENING_MINUTE = "alarm_evening_minute"
         private const val KEY_BREAK_NOTIFICATIONS = "break_notifications_enabled"
+        private const val KEY_LAST_BG_SYNC_MILLIS = "last_bg_sync_millis"
+        private const val KEY_LAST_BG_SYNC_STATUS = "last_bg_sync_status"
         private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
 
