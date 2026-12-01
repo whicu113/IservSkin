@@ -1525,8 +1525,10 @@ private fun SettingsSheet(
     val needsAlarmPerm = alarmSyncState is SchoolAlarmScheduler.AlarmSyncState.NeedsExactAlarmPermission
     val verifiedInSystem = (alarmSyncState as? SchoolAlarmScheduler.AlarmSyncState.Scheduled)?.verifiedInSystem == true
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         shape = RoundedCornerShape(topStart = AppRadius.xl, topEnd = AppRadius.xl),
         containerColor = MaterialTheme.colorScheme.surface
     ) {
