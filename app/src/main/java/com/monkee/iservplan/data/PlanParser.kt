@@ -291,6 +291,23 @@ object PlanParser {
         return arr.toString()
     }
 
+    /**
+     * Computes the next trigger timestamp (today or tomorrow if already past) for the evening alarm status notification.
+     */
+    fun calculateNextEveningCheckEpochMillis(
+        hour: Int,
+        minute: Int,
+        now: LocalDateTime = LocalDateTime.now(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Long {
+        val targetTime = LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        var targetDt = LocalDateTime.of(now.toLocalDate(), targetTime)
+        if (!targetDt.isAfter(now)) {
+            targetDt = targetDt.plusDays(1)
+        }
+        return targetDt.atZone(zoneId).toInstant().toEpochMilli()
+    }
+
     private val CORE_WEEKDAYS = listOf("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag")
     private val ORDERED_WEEKDAYS = CORE_WEEKDAYS + "Samstag"
 

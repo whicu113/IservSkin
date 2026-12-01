@@ -41,6 +41,13 @@ class SchoolAlarmReceiver : BroadcastReceiver() {
                 ContextCompat.startForegroundService(context, serviceIntent)
             }
 
+            SchoolAlarmScheduler.ACTION_EVENING_CHECK -> {
+                SchoolAlarmScheduler.postEveningConfirmationNotification(
+                    context = context,
+                    prefsManager = PrefsManager(context)
+                )
+            }
+
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,

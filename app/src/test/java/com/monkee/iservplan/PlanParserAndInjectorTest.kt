@@ -228,4 +228,20 @@ class PlanParserAndInjectorTest {
         assertEquals("03 09:45 11:15", roundTripped[1].period)
         assertEquals(LessonStatus.CANCELLED, roundTripped[0].status)
     }
+
+    @Test
+    fun `calculateNextEveningCheckEpochMillis picks tonight before check hour and tomorrow after`() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val beforeTenPm = java.time.LocalDateTime.of(2026, 12, 1, 20, 50)
+        val sameNight = java.time.Instant.ofEpochMilli(
+            PlanParser.calculateNextEveningCheckEpochMillis(22, 0, now = beforeTenPm, zoneId = zone)
+        ).atZone(zone).toLocalDateTime()
+        assertEquals(java.time.LocalDateTime.of(2026, 12, 1, 22, 0), sameNight)
+
+        val afterTenPm = java.time.LocalDateTime.of(2026, 12, 1, 22, 5)
+        val nextNight = java.time.Instant.ofEpochMilli(
+            PlanParser.calculateNextEveningCheckEpochMillis(22, 0, now = afterTenPm, zoneId = zone)
+        ).atZone(zone).toLocalDateTime()
+        assertEquals(java.time.LocalDateTime.of(2026, 12, 2, 22, 0), nextNight)
+    }
 }

@@ -1,15 +1,22 @@
 package com.monkee.iservplan.alarm
 
+import android.Manifest
 import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.monkee.iservplan.MainActivity
+import com.monkee.iservplan.R
 import com.monkee.iservplan.data.PlanParser
 import com.monkee.iservplan.data.PrefsManager
 import com.monkee.iservplan.model.Lesson
@@ -19,15 +26,21 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * Schedules, updates, and cancels the single dynamic IServPlan school alarm via AlarmManager.setAlarmClock.
+ * Schedules, updates, verifies, and cancels the dynamic IServPlan school alarm and its evening confirmation check.
  */
 object SchoolAlarmScheduler {
 
     private const val TAG = "IServPlanAlarm"
     private const val REQUEST_CODE_ALARM = 4101
     private const val REQUEST_CODE_SHOW = 4102
+    private const val REQUEST_CODE_EVENING_CHECK = 4103
+    private const val REQUEST_CODE_TEST_ALARM = 4104
+
+    private const val STATUS_CHANNEL_ID = "iservplan_alarm_status_channel"
+    private const val STATUS_NOTIFICATION_ID = 4110
 
     const val ACTION_ALARM_TRIGGER = "com.monkee.iservplan.alarm.TRIGGER"
+    const val ACTION_EVENING_CHECK = "com.monkee.iservplan.alarm.EVENING_CHECK"
     const val EXTRA_SCHOOL_START = "extra_school_start"
     const val EXTRA_COURSE = "extra_course"
     const val EXTRA_ROOM = "extra_room"
@@ -38,13 +51,30 @@ object SchoolAlarmScheduler {
         data object Disabled : AlarmSyncState
         data object NoUpcomingLesson : AlarmSyncState
         data class NeedsExactAlarmPermission(val plan: PlanParser.WakeAlarmPlan) : AlarmSyncState
-        data class Scheduled(val plan: PlanParser.WakeAlarmPlan) : AlarmSyncState
+        data class Scheduled(
+            val plan: PlanParser.WakeAlarmPlan,
+            val verifiedInSystem: Boolean
+        ) : AlarmSyncState
     }
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         return alarmManager.canScheduleExactAlarms()
+    }
+
+    fun isAlarmArmedInSystem(context: Context): Boolean {
+        val existing = buildTriggerPendingIntent(
+            context = context,
+            requestCode = REQUEST_CODE_ALARM,
+            wakeTimeText = "",
+            schoolStartTime = "",
+            firstCourse = "",
+            room = "",
+            dayName = "",
+            flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        return existing != null && canScheduleExactAlarms(context)
     }
 
     fun buildExactAlarmSettingsIntent(context: Context): Intent {
@@ -60,7 +90,7 @@ object SchoolAlarmScheduler {
     }
 
     /**
-     * Re-evaluates the cached or supplied schedule and keeps a single exact alarm up to date.
+     * Re-evaluates the cached or supplied schedule, updates the exact alarm, and arms/cancels the evening check.
      */
     fun syncAlarm(
         context: Context,
@@ -71,8 +101,11 @@ object SchoolAlarmScheduler {
         val lessons = lessonsOverride ?: prefsManager.getCachedWeeklyLessons()
         if (!prefsManager.alarmEnabled) {
             cancelAlarm(context)
+            cancelEveningCheck(context)
             return AlarmSyncState.Disabled
         }
+
+        scheduleEveningCheck(context, prefsManager, now)
 
         val plan = PlanParser.calculateNextWakeAlarm(
             lessons = lessons,
@@ -91,6 +124,7 @@ object SchoolAlarmScheduler {
 
         scheduleExactAlarmClock(
             context = context,
+            requestCode = REQUEST_CODE_ALARM,
             triggerAtMillis = plan.wakeEpochMillis,
             wakeTimeText = plan.wakeTimeText,
             schoolStartTime = plan.schoolStartTime,
@@ -99,12 +133,201 @@ object SchoolAlarmScheduler {
             dayName = plan.dayName
         )
 
+        val verified = isAlarmArmedInSystem(context)
         Log.i(
             TAG,
             "Scheduled school alarm for ${plan.dayName} ${plan.wakeTimeText} " +
-                "(school start ${plan.schoolStartTime}, course=${plan.firstCourse})"
+                "(school start ${plan.schoolStartTime}, course=${plan.firstCourse}, verified=$verified)"
         )
-        return AlarmSyncState.Scheduled(plan)
+        return AlarmSyncState.Scheduled(plan = plan, verifiedInSystem = verified)
+    }
+
+    /**
+     * Schedules the daily evening check notification (default 22:00) confirming tomorrow's alarm & school start.
+     */
+    fun scheduleEveningCheck(
+        context: Context,
+        prefsManager: PrefsManager,
+        now: LocalDateTime = LocalDateTime.now()
+    ) {
+        if (!prefsManager.alarmEnabled || !prefsManager.alarmEveningNoticeEnabled) {
+            cancelEveningCheck(context)
+            return
+        }
+
+        val triggerAtMillis = PlanParser.calculateNextEveningCheckEpochMillis(
+            hour = prefsManager.alarmEveningHour,
+            minute = prefsManager.alarmEveningMinute,
+            now = now
+        )
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pendingIntent = buildEveningCheckPendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+
+        if (canScheduleExactAlarms(context)) {
+            alarmManager.setExactAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        } else {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        }
+        Log.i(
+            TAG,
+            "Scheduled evening confirmation check for ${
+                String.format("%02d:%02d", prefsManager.alarmEveningHour, prefsManager.alarmEveningMinute)
+            }"
+        )
+    }
+
+    fun cancelEveningCheck(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val existing = buildEveningCheckPendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (existing != null) {
+            alarmManager.cancel(existing)
+            existing.cancel()
+        }
+    }
+
+    /**
+     * Posts the evening status notification showing whether the system alarm is active and tomorrow's school start.
+     */
+    fun postEveningConfirmationNotification(
+        context: Context,
+        prefsManager: PrefsManager,
+        now: LocalDateTime = LocalDateTime.now()
+    ) {
+        if (!prefsManager.alarmEnabled) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val state = syncAlarm(context, prefsManager, now = now)
+        ensureStatusChannel(context)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val openAppPending = PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_SHOW,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, STATUS_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setAutoCancel(true)
+            .setContentIntent(openAppPending)
+
+        when (state) {
+            is AlarmSyncState.Scheduled -> {
+                val plan = state.plan
+                val tomorrowDate = now.toLocalDate().plusDays(1)
+                val isTomorrow = plan.wakeDateTime.toLocalDate() == tomorrowDate
+                val dayLabel = if (isTomorrow) "Morgen (${plan.dayName})" else plan.dayName
+                val leadText = formatLeadMinutes(prefsManager.alarmLeadMinutes)
+                val roomPart = if (plan.room.isNotBlank()) " · Raum ${plan.room}" else ""
+                val delayLine = if (plan.isDelayedByCancellation) {
+                    "\nHinweis: Erste Stunde entfällt – spätere Weckzeit!"
+                } else {
+                    ""
+                }
+                val systemLine = if (state.verifiedInSystem) {
+                    "\nSystem-Check: Wecker ist aktiv gestellt."
+                } else {
+                    "\nHinweis: Systemstatus bitte in der App prüfen."
+                }
+
+                val summary = if (isTomorrow) {
+                    "Schulbeginn morgen: ${plan.schoolStartTime} Uhr (${plan.firstCourse})"
+                } else {
+                    "Morgen frei · Nächster Schulbeginn ${plan.dayName} ${plan.schoolStartTime} Uhr"
+                }
+
+                builder
+                    .setContentTitle("Wecker aktiv: $dayLabel ${plan.wakeTimeText} Uhr")
+                    .setContentText(summary)
+                    .setStyle(
+                        NotificationCompat.BigTextStyle().bigText(
+                            "Weckzeit: ${plan.dayName}, ${plan.wakeTimeText} Uhr ($leadText vor Unterrichtsbeginn)\n" +
+                                "Schulbeginn: ${plan.schoolStartTime} Uhr · ${plan.firstCourse}$roomPart" +
+                                delayLine + systemLine
+                        )
+                    )
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+            }
+
+            is AlarmSyncState.NeedsExactAlarmPermission -> {
+                val permPending = PendingIntent.getActivity(
+                    context,
+                    4111,
+                    buildExactAlarmSettingsIntent(context),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder
+                    .setContentTitle("Wecker nicht aktiv – Freigabe fehlt")
+                    .setContentText("Tippe hier, um exakte Alarme für morgen (${state.plan.wakeTimeText} Uhr) zu erlauben.")
+                    .setContentIntent(permPending)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+            }
+
+            AlarmSyncState.NoUpcomingLesson -> {
+                builder
+                    .setContentTitle("Morgen kein Wecker nötig")
+                    .setContentText("Im aktuellen Plan steht für die kommenden Tage kein Unterricht.")
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            }
+
+            AlarmSyncState.Disabled -> return
+        }
+
+        manager.notify(STATUS_NOTIFICATION_ID, builder.build())
+    }
+
+    /**
+     * Triggers a one-off test alarm in [seconds] without overwriting the real scheduled school alarm.
+     */
+    fun scheduleTestAlarmInSeconds(
+        context: Context,
+        seconds: Int,
+        lessons: List<Lesson>,
+        leadMinutes: Int
+    ): Boolean {
+        if (!canScheduleExactAlarms(context)) return false
+        val preview = PlanParser.calculateNextWakeAlarm(lessons, leadMinutes)
+        val triggerMillis = System.currentTimeMillis() + seconds * 1000L
+        val nowTime = LocalDateTime.ofInstant(
+            Instant.ofEpochMilli(triggerMillis),
+            ZoneId.systemDefault()
+        ).format(DateTimeFormatter.ofPattern("HH:mm"))
+
+        scheduleExactAlarmClock(
+            context = context,
+            requestCode = REQUEST_CODE_TEST_ALARM,
+            triggerAtMillis = triggerMillis,
+            wakeTimeText = nowTime,
+            schoolStartTime = preview?.schoolStartTime ?: "07:55",
+            firstCourse = preview?.firstCourse ?: "Test-Alarm",
+            room = preview?.room ?: "",
+            dayName = "Test"
+        )
+        return true
     }
 
     fun scheduleSnooze(
@@ -124,6 +347,7 @@ object SchoolAlarmScheduler {
 
         scheduleExactAlarmClock(
             context = context,
+            requestCode = REQUEST_CODE_ALARM,
             triggerAtMillis = triggerMillis,
             wakeTimeText = wakeTime,
             schoolStartTime = schoolStartTime,
@@ -138,6 +362,7 @@ object SchoolAlarmScheduler {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val triggerIntent = buildTriggerPendingIntent(
             context = context,
+            requestCode = REQUEST_CODE_ALARM,
             wakeTimeText = "",
             schoolStartTime = "",
             firstCourse = "",
@@ -166,6 +391,7 @@ object SchoolAlarmScheduler {
 
     private fun scheduleExactAlarmClock(
         context: Context,
+        requestCode: Int,
         triggerAtMillis: Long,
         wakeTimeText: String,
         schoolStartTime: String,
@@ -184,6 +410,7 @@ object SchoolAlarmScheduler {
         )
         val triggerIntent = buildTriggerPendingIntent(
             context = context,
+            requestCode = requestCode,
             wakeTimeText = wakeTimeText,
             schoolStartTime = schoolStartTime,
             firstCourse = firstCourse,
@@ -200,6 +427,7 @@ object SchoolAlarmScheduler {
 
     private fun buildTriggerPendingIntent(
         context: Context,
+        requestCode: Int,
         wakeTimeText: String,
         schoolStartTime: String,
         firstCourse: String,
@@ -215,6 +443,36 @@ object SchoolAlarmScheduler {
             putExtra(EXTRA_ROOM, room)
             putExtra(EXTRA_DAY_NAME, dayName)
         }
-        return PendingIntent.getBroadcast(context, REQUEST_CODE_ALARM, intent, flags)
+        return PendingIntent.getBroadcast(context, requestCode, intent, flags)
+    }
+
+    private fun buildEveningCheckPendingIntent(context: Context, flags: Int): PendingIntent? {
+        val intent = Intent(context, SchoolAlarmReceiver::class.java).apply {
+            action = ACTION_EVENING_CHECK
+        }
+        return PendingIntent.getBroadcast(context, REQUEST_CODE_EVENING_CHECK, intent, flags)
+    }
+
+    private fun ensureStatusChannel(context: Context) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(STATUS_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            STATUS_CHANNEL_ID,
+            "Abend-Bestätigung (Schul-Wecker)",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Abendliche Bestätigung (z. B. 22:00 Uhr), ob der Wecker aktiv ist und wann die Schule beginnt"
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun formatLeadMinutes(minutes: Int): String {
+        val h = minutes / 60
+        val m = minutes % 60
+        return when {
+            h > 0 && m > 0 -> "${h}h ${m}m"
+            h > 0 -> "${h} Std."
+            else -> "$m Min."
+        }
     }
 }

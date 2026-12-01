@@ -106,6 +106,18 @@ class PrefsManager(context: Context) {
         get() = prefs.getInt(KEY_ALARM_LEAD_MINUTES, DEFAULT_ALARM_LEAD_MINUTES)
         set(value) = prefs.edit().putInt(KEY_ALARM_LEAD_MINUTES, value.coerceIn(0, 300)).apply()
 
+    var alarmEveningNoticeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ALARM_EVENING_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_ALARM_EVENING_ENABLED, value).apply()
+
+    var alarmEveningHour: Int
+        get() = prefs.getInt(KEY_ALARM_EVENING_HOUR, DEFAULT_EVENING_HOUR)
+        set(value) = prefs.edit().putInt(KEY_ALARM_EVENING_HOUR, value.coerceIn(0, 23)).apply()
+
+    var alarmEveningMinute: Int
+        get() = prefs.getInt(KEY_ALARM_EVENING_MINUTE, DEFAULT_EVENING_MINUTE)
+        set(value) = prefs.edit().putInt(KEY_ALARM_EVENING_MINUTE, value.coerceIn(0, 59)).apply()
+
     var cachedWeeklyLessonsJson: String
         get() = prefs.getString(KEY_CACHED_LESSONS, "[]") ?: "[]"
         set(value) = prefs.edit().putString(KEY_CACHED_LESSONS, value).apply()
@@ -140,10 +152,15 @@ class PrefsManager(context: Context) {
         private const val KEY_ISERV_URL = "iserv_base_url"
         private const val KEY_ALARM_ENABLED = "alarm_enabled"
         private const val KEY_ALARM_LEAD_MINUTES = "alarm_lead_minutes"
+        private const val KEY_ALARM_EVENING_ENABLED = "alarm_evening_enabled"
+        private const val KEY_ALARM_EVENING_HOUR = "alarm_evening_hour"
+        private const val KEY_ALARM_EVENING_MINUTE = "alarm_evening_minute"
         private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
 
         const val DEFAULT_ISERV_URL = "https://amgsnet.de"
         const val DEFAULT_ALARM_LEAD_MINUTES = 90
+        const val DEFAULT_EVENING_HOUR = 22
+        const val DEFAULT_EVENING_MINUTE = 0
     }
 }

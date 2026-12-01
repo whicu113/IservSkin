@@ -118,6 +118,8 @@ fun MainScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var alarmEnabled by remember { mutableStateOf(prefsManager.alarmEnabled) }
     var alarmLeadMinutes by remember { mutableIntStateOf(prefsManager.alarmLeadMinutes) }
+    var eveningNoticeEnabled by remember { mutableStateOf(prefsManager.alarmEveningNoticeEnabled) }
+    var eveningHour by remember { mutableIntStateOf(prefsManager.alarmEveningHour) }
     var alarmSyncState by remember {
         mutableStateOf(SchoolAlarmScheduler.syncAlarm(context, prefsManager))
     }
@@ -126,22 +128,33 @@ fun MainScreen(
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val updateAlarmConfig: (Boolean, Int, List<Lesson>?) -> Unit = { enabled, leadMins, lessonsOverride ->
-        alarmEnabled = enabled
-        alarmLeadMinutes = leadMins.coerceIn(0, 300)
-        prefsManager.alarmEnabled = enabled
-        prefsManager.alarmLeadMinutes = alarmLeadMinutes
-        alarmSyncState = SchoolAlarmScheduler.syncAlarm(
-            context = context,
-            prefsManager = prefsManager,
-            lessonsOverride = lessonsOverride ?: weeklyLessons.takeIf { it.isNotEmpty() }
-        )
-    }
+    val updateAlarmConfig: (Boolean, Int, Boolean, Int, List<Lesson>?) -> Unit =
+        { enabled, leadMins, eveningOn, evHour, lessonsOverride ->
+            val wasEnabled = alarmEnabled
+            alarmEnabled = enabled
+            alarmLeadMinutes = leadMins.coerceIn(0, 300)
+            eveningNoticeEnabled = eveningOn
+            eveningHour = evHour.coerceIn(17, 23)
+            prefsManager.alarmEnabled = enabled
+            prefsManager.alarmLeadMinutes = alarmLeadMinutes
+            prefsManager.alarmEveningNoticeEnabled = eveningNoticeEnabled
+            prefsManager.alarmEveningHour = eveningHour
+            prefsManager.alarmEveningMinute = 0
+            alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+                context = context,
+                prefsManager = prefsManager,
+                lessonsOverride = lessonsOverride ?: weeklyLessons.takeIf { it.isNotEmpty() }
+            )
+            // If enabled in the evening after configured check hour, send immediate reassurance notification too
+            if (enabled && !wasEnabled && eveningOn && java.time.LocalTime.now().hour >= eveningHour) {
+                SchoolAlarmScheduler.postEveningConfirmationNotification(context, prefsManager)
+            }
+        }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        updateAlarmConfig(true, alarmLeadMinutes, null)
+        updateAlarmConfig(true, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
     }
 
     val exactAlarmLauncher = rememberLauncherForActivityResult(
@@ -713,6 +726,8 @@ fun MainScreen(
                         courses = courses,
                         alarmEnabled = alarmEnabled,
                         alarmLeadMinutes = alarmLeadMinutes,
+                        eveningNoticeEnabled = eveningNoticeEnabled,
+                        eveningHour = eveningHour,
                         alarmSyncState = alarmSyncState,
                         onAlarmToggle = { enable ->
                             if (enable) {
@@ -724,7 +739,7 @@ fun MainScreen(
                                 if (needsNotif) {
                                     notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
-                                    updateAlarmConfig(true, alarmLeadMinutes, null)
+                                    updateAlarmConfig(true, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
                                 }
                                 if (!SchoolAlarmScheduler.canScheduleExactAlarms(context)) {
                                     exactAlarmLauncher.launch(
@@ -732,11 +747,38 @@ fun MainScreen(
                                     )
                                 }
                             } else {
-                                updateAlarmConfig(false, alarmLeadMinutes, null)
+                                updateAlarmConfig(false, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
                             }
                         },
                         onAlarmLeadChange = { newLead ->
-                            updateAlarmConfig(alarmEnabled, newLead, null)
+                            updateAlarmConfig(alarmEnabled, newLead, eveningNoticeEnabled, eveningHour, null)
+                        },
+                        onEveningNoticeChange = { enabled, hour ->
+                            updateAlarmConfig(alarmEnabled, alarmLeadMinutes, enabled, hour, null)
+                        },
+                        onTestRingAlarm = {
+                            val ok = SchoolAlarmScheduler.scheduleTestAlarmInSeconds(
+                                context = context,
+                                seconds = 5,
+                                lessons = weeklyLessons,
+                                leadMinutes = alarmLeadMinutes
+                            )
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar(
+                                    if (ok) "Test-Wecker klingelt in 5 Sekunden" else "Bitte zuerst exakte Alarme erlauben"
+                                )
+                            }
+                        },
+                        onSendStatusNotificationNow = {
+                            if (!alarmEnabled) {
+                                updateAlarmConfig(true, alarmLeadMinutes, true, eveningHour, null)
+                            }
+                            SchoolAlarmScheduler.postEveningConfirmationNotification(context, prefsManager)
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar("Abend-Bestätigung wurde als Benachrichtigung gesendet")
+                            }
                         },
                         onRequestExactAlarmPermission = {
                             exactAlarmLauncher.launch(
@@ -829,9 +871,14 @@ private fun NativeWeeklyPlanView(
     courses: List<String>,
     alarmEnabled: Boolean,
     alarmLeadMinutes: Int,
+    eveningNoticeEnabled: Boolean,
+    eveningHour: Int,
     alarmSyncState: SchoolAlarmScheduler.AlarmSyncState,
     onAlarmToggle: (Boolean) -> Unit,
     onAlarmLeadChange: (Int) -> Unit,
+    onEveningNoticeChange: (Boolean, Int) -> Unit,
+    onTestRingAlarm: () -> Unit,
+    onSendStatusNotificationNow: () -> Unit,
     onRequestExactAlarmPermission: () -> Unit,
     onOpenSystemClock: (PlanParser.WakeAlarmPlan) -> Unit,
     onSwitchToWeb: () -> Unit,
@@ -1106,10 +1153,15 @@ private fun NativeWeeklyPlanView(
                             SchoolAlarmControlCard(
                                 alarmEnabled = alarmEnabled,
                                 leadMinutes = alarmLeadMinutes,
+                                eveningNoticeEnabled = eveningNoticeEnabled,
+                                eveningHour = eveningHour,
                                 syncState = alarmSyncState,
                                 previewPlan = previewPlan,
                                 onToggle = onAlarmToggle,
                                 onLeadChange = onAlarmLeadChange,
+                                onEveningNoticeChange = onEveningNoticeChange,
+                                onTestRingAlarm = onTestRingAlarm,
+                                onSendStatusNotificationNow = onSendStatusNotificationNow,
                                 onRequestPermission = onRequestExactAlarmPermission,
                                 onOpenSystemClock = onOpenSystemClock
                             )
@@ -1197,10 +1249,15 @@ private fun formatLeadTimeLabel(minutes: Int): String {
 private fun SchoolAlarmControlCard(
     alarmEnabled: Boolean,
     leadMinutes: Int,
+    eveningNoticeEnabled: Boolean,
+    eveningHour: Int,
     syncState: SchoolAlarmScheduler.AlarmSyncState,
     previewPlan: PlanParser.WakeAlarmPlan?,
     onToggle: (Boolean) -> Unit,
     onLeadChange: (Int) -> Unit,
+    onEveningNoticeChange: (Boolean, Int) -> Unit,
+    onTestRingAlarm: () -> Unit,
+    onSendStatusNotificationNow: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenSystemClock: (PlanParser.WakeAlarmPlan) -> Unit
 ) {
@@ -1211,6 +1268,7 @@ private fun SchoolAlarmControlCard(
         else -> previewPlan
     }
     val needsPermission = syncState is SchoolAlarmScheduler.AlarmSyncState.NeedsExactAlarmPermission
+    val verifiedInSystem = (syncState as? SchoolAlarmScheduler.AlarmSyncState.Scheduled)?.verifiedInSystem == true
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1285,6 +1343,26 @@ private fun SchoolAlarmControlCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (alarmEnabled && verifiedInSystem) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                        ) {
+                            AppStatusPill(
+                                label = "Im System aktiv",
+                                color = StatusNormal,
+                                icon = Icons.Rounded.Verified
+                            )
+                            if (eveningNoticeEnabled) {
+                                Text(
+                                    text = "Info ab ${String.format("%02d:00", eveningHour)} Uhr",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
 
                 IconButton(onClick = { expanded = !expanded }) {
@@ -1384,26 +1462,102 @@ private fun SchoolAlarmControlCard(
                         }
                     }
 
-                    if (activePlan != null) {
-                        Spacer(modifier = Modifier.height(AppSpacing.xs))
+                    if (activePlan != null || alarmEnabled) {
+                        Spacer(modifier = Modifier.height(AppSpacing.md))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Spacer(modifier = Modifier.height(AppSpacing.sm))
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            TextButton(
-                                onClick = { onOpenSystemClock(activePlan) },
-                                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Abend-Bestätigung (ab ${String.format("%02d:00", eveningHour)} Uhr)",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = "Zeigt Weckzeit & Schulbeginn für den nächsten Tag",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = eveningNoticeEnabled,
+                                onCheckedChange = { onEveningNoticeChange(it, eveningHour) }
+                            )
+                        }
+
+                        if (eveningNoticeEnabled) {
+                            Spacer(modifier = Modifier.height(AppSpacing.xs))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                            ) {
+                                listOf(20, 21, 22, 23).forEach { hr ->
+                                    FilterChip(
+                                        selected = eveningHour == hr,
+                                        onClick = { onEveningNoticeChange(true, hr) },
+                                        shape = RoundedCornerShape(AppRadius.sm),
+                                        label = { Text("${hr}:00", style = MaterialTheme.typography.labelMedium) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(AppSpacing.xs))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onTestRingAlarm,
+                                shape = RoundedCornerShape(AppRadius.sm),
+                                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp),
+                                modifier = Modifier.height(AppSizes.compactButtonHeight)
                             ) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    imageVector = Icons.Rounded.NotificationsActive,
                                     contentDescription = null,
                                     modifier = Modifier.size(AppSizes.iconSmall)
                                 )
-                                Spacer(modifier = Modifier.width(AppSpacing.xs))
-                                Text(
-                                    text = "In System-Uhr anlegen",
-                                    style = MaterialTheme.typography.labelMedium
+                                Spacer(modifier = Modifier.width(AppSpacing.xxs))
+                                Text("5s Test-Wecker", style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = onSendStatusNotificationNow,
+                                shape = RoundedCornerShape(AppRadius.sm),
+                                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp),
+                                modifier = Modifier.height(AppSizes.compactButtonHeight)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MarkEmailRead,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(AppSizes.iconSmall)
                                 )
+                                Spacer(modifier = Modifier.width(AppSpacing.xxs))
+                                Text("Info testen", style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (activePlan != null) {
+                                TextButton(
+                                    onClick = { onOpenSystemClock(activePlan) },
+                                    contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp),
+                                    modifier = Modifier.height(AppSizes.compactButtonHeight)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(AppSizes.iconSmall)
+                                    )
+                                    Spacer(modifier = Modifier.width(AppSpacing.xxs))
+                                    Text("System-Uhr", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }
