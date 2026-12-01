@@ -1,0 +1,110 @@
+package com.monkee.iservplan.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.monkee.iservplan.model.CourseSuggestion
+
+/**
+ * Manages user preferences: saved courses, settings, and discovered courses from IServ.
+ */
+class PrefsManager(context: Context) {
+
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("iservplan_prefs", Context.MODE_PRIVATE)
+
+    // ── Courses ──────────────────────────────────────────────────────────
+
+    var courses: List<String>
+        get() {
+            val raw = prefs.getString(KEY_COURSES, "") ?: ""
+            return if (raw.isBlank()) emptyList()
+            else raw.split(";;").filter { it.isNotBlank() }
+        }
+        set(value) {
+            prefs.edit().putString(KEY_COURSES, value.joinToString(";;")).apply()
+        }
+
+    fun addCourse(course: String) {
+        val current = courses.toMutableList()
+        val trimmed = course.trim()
+        if (trimmed.isNotBlank() && trimmed !in current) {
+            current.add(trimmed)
+            courses = current
+        }
+    }
+
+    fun removeCourse(course: String) {
+        courses = courses.filter { it != course }
+    }
+
+    // ── Discovered courses from IServ plan ───────────────────────────────
+
+    var discoveredCourses: List<String>
+        get() {
+            val raw = prefs.getString(KEY_DISCOVERED, "") ?: ""
+            return if (raw.isBlank()) emptyList()
+            else raw.split(";;").filter { it.isNotBlank() }
+        }
+        set(value) {
+            prefs.edit().putString(KEY_DISCOVERED, value.distinct().joinToString(";;")).apply()
+        }
+
+    var discoveredSuggestionsJson: String
+        get() = prefs.getString(KEY_DISCOVERED_RICH, "[]") ?: "[]"
+        set(value) {
+            prefs.edit().putString(KEY_DISCOVERED_RICH, value).apply()
+        }
+
+    fun getCourseSuggestions(): List<CourseSuggestion> {
+        val rich = PlanParser.parseCourseSuggestions(discoveredSuggestionsJson)
+        if (rich.isNotEmpty()) return rich
+        // Fallback to plain discovered course strings
+        return discoveredCourses.map { sub ->
+            val letters = sub.filter { it.isLetter() }
+            CourseSuggestion(
+                id = sub,
+                subject = sub,
+                isLeistungsfach = letters.isNotEmpty() && letters.all { it.isUpperCase() }
+            )
+        }
+    }
+
+    // ── Setup state ──────────────────────────────────────────────────────
+
+    var isSetupComplete: Boolean
+        get() = prefs.getBoolean(KEY_SETUP_DONE, false)
+        set(value) = prefs.edit().putBoolean(KEY_SETUP_DONE, value).apply()
+
+    // ── UI preferences ───────────────────────────────────────────────────
+
+    var darkModeSkin: Boolean
+        get() = prefs.getBoolean(KEY_DARK_MODE, true)
+        set(value) = prefs.edit().putBoolean(KEY_DARK_MODE, value).apply()
+
+    var hideNavigation: Boolean
+        get() = prefs.getBoolean(KEY_HIDE_NAV, false)
+        set(value) = prefs.edit().putBoolean(KEY_HIDE_NAV, value).apply()
+
+    var autoNavigateToPlan: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_NAV, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_NAV, value).apply()
+
+    // ── IServ URL ────────────────────────────────────────────────────────
+
+    var iservBaseUrl: String
+        get() = prefs.getString(KEY_ISERV_URL, DEFAULT_ISERV_URL) ?: DEFAULT_ISERV_URL
+        set(value) = prefs.edit().putString(KEY_ISERV_URL, value).apply()
+
+    companion object {
+        private const val KEY_COURSES = "courses_list"
+        private const val KEY_DISCOVERED = "discovered_courses_list"
+        private const val KEY_DISCOVERED_RICH = "discovered_suggestions_json"
+        private const val KEY_SETUP_DONE = "setup_complete"
+        private const val KEY_DARK_MODE = "dark_mode_skin"
+        private const val KEY_HIDE_NAV = "hide_navigation"
+        private const val KEY_AUTO_NAV = "auto_navigate_plan"
+        private const val KEY_ISERV_URL = "iserv_base_url"
+
+        const val DEFAULT_ISERV_URL = "https://amgsnet.de"
+    }
+}

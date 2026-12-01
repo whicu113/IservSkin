@@ -1,0 +1,45 @@
+package com.monkee.iservplan.model
+
+/**
+ * Represents a single lesson/entry from the schedule or substitution plan.
+ */
+data class Lesson(
+    val day: String = "",        // e.g. "Montag", "Dienstag", ...
+    val period: String,          // e.g. "1", "3-4"
+    val course: String,          // e.g. "mat2", "deu1", "M3"
+    val subject: String,         // e.g. "Mathematik", "Deutsch"
+    val teacher: String,         // e.g. "Mül"
+    val room: String,            // e.g. "2.10"
+    val status: LessonStatus,
+    val info: String = "",       // Additional info/remark
+    val originalTeacher: String = "",
+    val originalRoom: String = ""
+)
+
+enum class LessonStatus {
+    NORMAL,
+    CANCELLED,       // Entfall / Ausfall
+    SUBSTITUTION,    // Vertretung
+    EVA,             // Eigenverantwortliches Arbeiten
+    ROOM_CHANGE,     // Raumänderung
+    SHIFTED          // Verlegung
+}
+
+/**
+ * User-defined course for filtering.
+ */
+data class UserCourse(
+    val identifier: String,
+    val displayName: String = identifier
+)
+
+/**
+ * Rich course option discovered from the IServ timetable for live autocomplete.
+ */
+data class CourseSuggestion(
+    val id: String,              // e.g. "s3 (Mr)" or "M3"
+    val subject: String,         // e.g. "s3", "M3", "E1", "ph"
+    val teacher: String = "",    // e.g. "Mr", "Hr" if available on IServ
+    val rooms: String = "",      // e.g. "SH1, SH2"
+    val isLeistungsfach: Boolean = false
+)

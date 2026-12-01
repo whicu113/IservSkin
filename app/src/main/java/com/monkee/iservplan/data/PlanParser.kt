@@ -1,0 +1,385 @@
+package com.monkee.iservplan.data
+
+import com.monkee.iservplan.model.CourseSuggestion
+import com.monkee.iservplan.model.Lesson
+import com.monkee.iservplan.model.LessonStatus
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+
+/**
+ * Parses extracted filter & weekly plan JSON messages coming from JavaScript.
+ */
+object PlanParser {
+
+    data class FilterStats(
+        val total: Int = 0,
+        val cancelled: Int = 0,
+        val changed: Int = 0,
+        val scanned: Int = 0,
+        val date: String = ""
+    )
+
+    data class PeriodTimeInfo(
+        val startTime: String = "",
+        val endTime: String = "",
+        val periodLabel: String = "",
+        val sortMinutes: Int = Int.MAX_VALUE
+    )
+
+    data class SchoolStartSummary(
+        val startTime: String = "",
+        val firstCourse: String = "",
+        val isDelayed: Boolean = false,
+        val allCancelled: Boolean = false
+    )
+
+    private val AMGS_PERIOD_TIMES: Map<Int, Pair<String, String>> = mapOf(
+        1 to ("07:55" to "08:40"),
+        2 to ("08:45" to "09:30"),
+        3 to ("09:45" to "10:30"),
+        4 to ("10:30" to "11:15"),
+        5 to ("11:30" to "12:15"),
+        6 to ("12:20" to "13:05"),
+        7 to ("13:05" to "14:20"),
+        8 to ("14:20" to "15:05"),
+        9 to ("15:10" to "15:55"),
+        10 to ("16:05" to "16:50"),
+        11 to ("16:50" to "17:35")
+    )
+
+    private val TIME_REGEX = Regex("""\b(\d{1,2}:\d{2})\b""")
+    private val PERIOD_NUM_REGEX = Regex("""\b0?(\d{1,2})\b""")
+
+    private fun padTime(raw: String): String {
+        val parts = raw.split(":")
+        if (parts.size != 2) return raw
+        return "${parts[0].padStart(2, '0')}:${parts[1].padStart(2, '0')}"
+    }
+
+    private fun toMinutes(hhmm: String): Int {
+        val parts = hhmm.split(":")
+        if (parts.size != 2) return Int.MAX_VALUE
+        val h = parts[0].toIntOrNull() ?: return Int.MAX_VALUE
+        val m = parts[1].toIntOrNull() ?: return Int.MAX_VALUE
+        return h * 60 + m
+    }
+
+    /**
+     * Resolves clean start time, end time, and formatted period label from either DOM-extracted
+     * timestamps (e.g. "01 07:55 08:40") or plain period numbers (e.g. "1", "3-4") using AMGS times.
+     */
+    fun resolvePeriodTime(periodRaw: String): PeriodTimeInfo {
+        val raw = periodRaw.trim()
+        if (raw.isEmpty()) return PeriodTimeInfo()
+
+        val lower = raw.lowercase()
+        val explicitTimes = TIME_REGEX.findAll(raw).map { padTime(it.groupValues[1]) }.toList()
+        val withoutTimes = TIME_REGEX.replace(raw, " ")
+        val nums = PERIOD_NUM_REGEX.findAll(withoutTimes)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .filter { it in 1..14 }
+            .toList()
+
+        val firstNum = nums.firstOrNull()
+        val lastNum = if (nums.size >= 2 && nums.last() > (firstNum ?: 0)) nums.last() else firstNum
+
+        val isLunch = lower.contains("mittagspause") || lower == "pause" || firstNum == 7
+        val periodLabel = when {
+            isLunch -> "Mittagspause"
+            firstNum != null && lastNum != null && lastNum > firstNum -> "$firstNum.–$lastNum. Std."
+            firstNum != null -> "$firstNum. Std."
+            else -> raw
+        }
+
+        val fallbackStart = when {
+            lower.contains("mittagspause") -> AMGS_PERIOD_TIMES[7]?.first.orEmpty()
+            firstNum != null -> AMGS_PERIOD_TIMES[firstNum]?.first.orEmpty()
+            else -> ""
+        }
+        val fallbackEnd = when {
+            lower.contains("mittagspause") -> AMGS_PERIOD_TIMES[7]?.second.orEmpty()
+            lastNum != null -> AMGS_PERIOD_TIMES[lastNum]?.second.orEmpty()
+            else -> ""
+        }
+
+        val startTime: String
+        val endTime: String
+        when {
+            explicitTimes.size >= 2 -> {
+                startTime = explicitTimes.first()
+                val rawEnd = explicitTimes.last()
+                endTime = if (
+                    lastNum != null && firstNum != null && lastNum > firstNum &&
+                    rawEnd == AMGS_PERIOD_TIMES[firstNum]?.second && fallbackEnd.isNotBlank()
+                ) {
+                    fallbackEnd
+                } else {
+                    rawEnd
+                }
+            }
+            explicitTimes.size == 1 -> {
+                val single = explicitTimes.first()
+                if (firstNum != null && single == AMGS_PERIOD_TIMES[firstNum]?.second && fallbackStart.isNotBlank()) {
+                    startTime = fallbackStart
+                    endTime = fallbackEnd.ifBlank { single }
+                } else {
+                    startTime = single
+                    endTime = fallbackEnd
+                }
+            }
+            else -> {
+                startTime = fallbackStart
+                endTime = fallbackEnd
+            }
+        }
+
+        val sortMins = if (startTime.isNotBlank()) {
+            toMinutes(startTime)
+        } else {
+            (firstNum ?: 99) * 100
+        }
+
+        return PeriodTimeInfo(
+            startTime = startTime,
+            endTime = endTime,
+            periodLabel = periodLabel,
+            sortMinutes = sortMins
+        )
+    }
+
+    /**
+     * Computes when the student actually has to be at school on a day, accounting for cancelled first lessons.
+     */
+    fun summarizeDayStart(dayLessons: List<Lesson>): SchoolStartSummary? {
+        if (dayLessons.isEmpty()) return null
+        val enriched = dayLessons.map { it to resolvePeriodTime(it.period) }
+            .sortedBy { it.second.sortMinutes }
+
+        val firstActive = enriched.firstOrNull { (lesson, time) ->
+            lesson.status != LessonStatus.CANCELLED && time.startTime.isNotBlank()
+        }
+        if (firstActive == null) {
+            val anyCancelled = dayLessons.any { it.status == LessonStatus.CANCELLED }
+            return if (anyCancelled && dayLessons.all { it.status == LessonStatus.CANCELLED }) {
+                SchoolStartSummary(allCancelled = true)
+            } else {
+                null
+            }
+        }
+
+        val activeMins = firstActive.second.sortMinutes
+        val cancelledEarlier = enriched.any { (lesson, time) ->
+            lesson.status == LessonStatus.CANCELLED && time.sortMinutes < activeMins
+        }
+
+        return SchoolStartSummary(
+            startTime = firstActive.second.startTime,
+            firstCourse = firstActive.first.course.ifBlank { "Unterricht" },
+            isDelayed = cancelledEarlier,
+            allCancelled = false
+        )
+    }
+
+    private val CORE_WEEKDAYS = listOf("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag")
+    private val ORDERED_WEEKDAYS = CORE_WEEKDAYS + "Samstag"
+
+    /**
+     * Builds the ordered day tabs for "Mein Plan".
+     * Always keeps all 5 core school weekdays whenever standard weekdays exist so a day with 0 filtered
+     * courses never disappears and the current weekday remains selectable.
+     */
+    fun buildAvailableDays(lessons: List<Lesson>): List<String> {
+        val distinct = lessons.map { it.day.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return CORE_WEEKDAYS
+
+        val hasStandardWeekdays = distinct.any { d ->
+            ORDERED_WEEKDAYS.any { w -> d.equals(w, ignoreCase = true) || d.startsWith(w, ignoreCase = true) }
+        }
+        if (hasStandardWeekdays) {
+            val extraNonWeekdays = distinct.filter { d ->
+                ORDERED_WEEKDAYS.none { w -> d.equals(w, ignoreCase = true) || d.startsWith(w, ignoreCase = true) }
+            }
+            val withSaturday = if (distinct.any { it.startsWith("Samstag", ignoreCase = true) }) {
+                ORDERED_WEEKDAYS
+            } else {
+                CORE_WEEKDAYS
+            }
+            return withSaturday + extraNonWeekdays
+        }
+
+        return distinct.sortedBy { d ->
+            val idx = ORDERED_WEEKDAYS.indexOfFirst { w -> d.startsWith(w, ignoreCase = true) }
+            if (idx >= 0) idx else 99
+        }
+    }
+
+    /**
+     * Picks the best initial tab in "Mein Plan": matches today's German weekday (Mon-Fri, weekend -> Montag),
+     * a weekday in [planDate], or today's date (dd.MM.).
+     */
+    fun resolvePreferredDay(
+        availableDays: List<String>,
+        planDate: String = "",
+        today: LocalDate = LocalDate.now()
+    ): String {
+        if (availableDays.isEmpty()) return "Montag"
+
+        val targetWeekday = when (today.dayOfWeek) {
+            DayOfWeek.MONDAY -> "Montag"
+            DayOfWeek.TUESDAY -> "Dienstag"
+            DayOfWeek.WEDNESDAY -> "Mittwoch"
+            DayOfWeek.THURSDAY -> "Donnerstag"
+            DayOfWeek.FRIDAY -> "Freitag"
+            else -> "Montag"
+        }
+
+        availableDays.firstOrNull {
+            it.equals(targetWeekday, ignoreCase = true) || it.startsWith(targetWeekday, ignoreCase = true)
+        }?.let { return it }
+
+        val todayDateShort = today.format(DateTimeFormatter.ofPattern("dd.MM"))
+        availableDays.firstOrNull { it.contains(todayDateShort) }?.let { return it }
+
+        val planWeekday = ORDERED_WEEKDAYS.firstOrNull { planDate.contains(it, ignoreCase = true) }
+        if (planWeekday != null) {
+            availableDays.firstOrNull {
+                it.equals(planWeekday, ignoreCase = true) || it.startsWith(planWeekday, ignoreCase = true)
+            }?.let { return it }
+        }
+
+        return availableDays.first()
+    }
+
+    fun parseFilterStats(json: String): FilterStats {
+        return try {
+            val obj = JSONObject(json)
+            FilterStats(
+                total = obj.optInt("total", 0),
+                cancelled = obj.optInt("cancelled", 0),
+                changed = obj.optInt("changed", 0),
+                scanned = obj.optInt("scanned", 0),
+                date = obj.optString("date", "")
+            )
+        } catch (_: Exception) {
+            FilterStats()
+        }
+    }
+
+    fun parseWeeklyLessons(json: String): List<Lesson> {
+        return try {
+            val arr = JSONArray(json)
+            val result = ArrayList<Lesson>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val statusStr = obj.optString("status", "NORMAL").uppercase()
+                val status = when (statusStr) {
+                    "CANCELLED" -> LessonStatus.CANCELLED
+                    "SUBSTITUTION" -> LessonStatus.SUBSTITUTION
+                    "EVA" -> LessonStatus.EVA
+                    "ROOM-CHANGE", "ROOM_CHANGE" -> LessonStatus.ROOM_CHANGE
+                    "SHIFTED" -> LessonStatus.SHIFTED
+                    else -> LessonStatus.NORMAL
+                }
+                result.add(
+                    Lesson(
+                        day = obj.optString("day", ""),
+                        period = obj.optString("period", ""),
+                        course = obj.optString("course", ""),
+                        subject = obj.optString("course", ""),
+                        teacher = "",
+                        room = obj.optString("room", ""),
+                        status = status,
+                        info = obj.optString("info", "")
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun parseDiscoveredCourses(json: String): List<String> {
+        return try {
+            val arr = JSONArray(json)
+            val result = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val value = arr.optString(i, "").trim()
+                if (value.isNotEmpty()) {
+                    result.add(value)
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun parseCourseSuggestions(json: String): List<CourseSuggestion> {
+        return try {
+            val arr = JSONArray(json)
+            val result = ArrayList<CourseSuggestion>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val subject = obj.optString("subject", "").trim()
+                if (subject.isEmpty()) continue
+                val teacher = obj.optString("teacher", "").trim()
+                    .removePrefix("(").removeSuffix(")").trim()
+                val rooms = obj.optString("rooms", "").trim()
+                val id = if (teacher.isNotEmpty()) "$subject ($teacher)" else subject
+                val letters = subject.filter { it.isLetter() }
+                val isLf = letters.isNotEmpty() && letters.all { it.isUpperCase() }
+                result.add(
+                    CourseSuggestion(
+                        id = id,
+                        subject = subject,
+                        teacher = teacher,
+                        rooms = rooms,
+                        isLeistungsfach = isLf
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Ranks & filters discovered courses for live autocomplete:
+     * 1. Exact-case prefix match (so typing "M" puts M1, M2, M3 ahead of m1, m2)
+     * 2. Case-insensitive prefix match
+     * 3. Substring match on subject or teacher (so typing "Mr" or "s3" shows both "s3 (Hr)" and "s3 (Mr)")
+     */
+    fun filterCourseSuggestions(
+        query: String,
+        allSuggestions: List<CourseSuggestion>
+    ): List<CourseSuggestion> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val qNoSpace = q.replace(" ", "")
+
+        return allSuggestions.mapNotNull { s ->
+            val sub = s.subject.trim()
+            val subNoSpace = sub.replace(" ", "")
+            val rank = when {
+                sub.startsWith(q) || subNoSpace.startsWith(qNoSpace) -> 0
+                sub.startsWith(q, ignoreCase = true) || subNoSpace.startsWith(qNoSpace, ignoreCase = true) -> 1
+                q.length >= 2 && (s.id.contains(q, ignoreCase = true) ||
+                    s.teacher.contains(q, ignoreCase = true) ||
+                    subNoSpace.contains(qNoSpace, ignoreCase = true)) -> 2
+                else -> -1
+            }
+            if (rank >= 0) rank to s else null
+        }.sortedWith(
+            compareBy<Pair<Int, CourseSuggestion>>(
+                { it.first },
+                { it.second.subject.lowercase() },
+                { it.second.teacher.lowercase() }
+            )
+        ).map { it.second }
+    }
+}

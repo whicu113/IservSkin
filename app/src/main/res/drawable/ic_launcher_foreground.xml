@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Calendar/Plan icon shape -->
+    <group
+        android:translateX="22"
+        android:translateY="22">
+
+        <!-- Calendar body -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M56,8H52V4c0,-2.2 -1.8,-4 -4,-4s-4,1.8 -4,4v4H20V4c0,-2.2 -1.8,-4 -4,-4s-4,1.8 -4,4v4H8C3.6,8 0,11.6 0,16v44c0,4.4 3.6,8 8,8h48c4.4,0 8,-3.6 8,-8V16C64,11.6 60.4,8 56,8zM56,60H8V24h48V60z"/>
+
+        <!-- Check mark for "plan" -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M24,46l-8,-8 2.8,-2.8L24,40.4 41.2,23.2 44,26z"/>
+    </group>
+</vector>

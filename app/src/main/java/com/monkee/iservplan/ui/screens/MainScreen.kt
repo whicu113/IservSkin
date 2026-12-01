@@ -1,0 +1,1368 @@
+package com.monkee.iservplan.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.util.Log
+import android.view.ViewGroup
+import android.webkit.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Assignment
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
+import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.monkee.iservplan.data.JsInjector
+import com.monkee.iservplan.data.PlanParser
+import com.monkee.iservplan.data.PrefsManager
+import com.monkee.iservplan.model.Lesson
+import com.monkee.iservplan.model.LessonStatus
+import com.monkee.iservplan.ui.components.AppSegmentedSwitch
+import com.monkee.iservplan.ui.components.AppSettingsToggleRow
+import com.monkee.iservplan.ui.components.AppSkeletonSchedule
+import com.monkee.iservplan.ui.components.AppStateCard
+import com.monkee.iservplan.ui.components.AppStatusPill
+import com.monkee.iservplan.ui.theme.*
+import kotlinx.coroutines.launch
+
+private const val TAG = "IServPlan"
+private const val VIEW_MODE_NATIVE = 0
+private const val VIEW_MODE_WEB = 1
+
+/**
+ * Main screen:
+ *  - Shows the live IServ WebView (skinned & filtered to hide other parallel Oberstufe courses)
+ *  - Also extracts weekly/daily lessons so the student can view a clean native "Mein Plan" schedule
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun MainScreen(
+    prefsManager: PrefsManager,
+    onNavigateToSetup: () -> Unit
+) {
+    val context = LocalContext.current
+    val isDebuggable = remember(context) {
+        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    var courses by remember { mutableStateOf(prefsManager.courses) }
+    var darkMode by remember { mutableStateOf(prefsManager.darkModeSkin) }
+    var hideNav by remember { mutableStateOf(prefsManager.hideNavigation) }
+    var autoNav by remember { mutableStateOf(prefsManager.autoNavigateToPlan) }
+    val baseUrl = prefsManager.iservBaseUrl
+
+    var webView by remember { mutableStateOf<WebView?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var loadErrorMessage by remember { mutableStateOf<String?>(null) }
+    var currentUrl by remember { mutableStateOf("") }
+    var canGoBack by remember { mutableStateOf(false) }
+    var hasAutoNavigated by remember { mutableStateOf(false) }
+    var autoNavPending by remember { mutableStateOf(false) }
+
+    // View mode: VIEW_MODE_NATIVE (default) = Mein Plan, VIEW_MODE_WEB = Skinned IServ Live WebView
+    var viewMode by remember { mutableIntStateOf(VIEW_MODE_NATIVE) }
+
+    // Live counts, extracted date & lessons from JavaScript
+    var totalEntries by remember { mutableIntStateOf(0) }
+    var cancelledEntries by remember { mutableIntStateOf(0) }
+    var changedEntries by remember { mutableIntStateOf(0) }
+    var scannedSlots by remember { mutableIntStateOf(0) }
+    var planDate by remember { mutableStateOf("") }
+    var weeklyLessons by remember { mutableStateOf<List<Lesson>>(emptyList()) }
+
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    val triggerFilter: (Boolean) -> Unit = { showToast ->
+        if (courses.isNotEmpty()) {
+            val script = JsInjector.buildFilterScript(
+                courses = courses,
+                darkMode = darkMode,
+                hideNav = hideNav
+            )
+            webView?.evaluateJavascript(script, null)
+            if (showToast) {
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(
+                        message = "Filter aktualisiert",
+                        duration = SnackbarDuration.Short
+                    )
+                }
+            }
+        }
+    }
+
+    val jumpToPlanInWeb = {
+        webView?.evaluateJavascript(JsInjector.buildSmartNavigateToPlanScript()) { res ->
+            Log.d(TAG, "SmartNav result: $res")
+        }
+        Unit
+    }
+
+    val isAuthPage = currentUrl.contains("/login") || currentUrl.contains("/auth/auth")
+    val showingNativePlan = viewMode == VIEW_MODE_NATIVE && !isAuthPage
+
+    BackHandler(enabled = viewMode == VIEW_MODE_WEB) {
+        if (canGoBack) {
+            webView?.goBack()
+        } else {
+            viewMode = VIEW_MODE_NATIVE
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Mein Stundenplan",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                        ) {
+                            if (planDate.isNotBlank()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CalendarToday,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = planDate,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                            }
+                            when {
+                                cancelledEntries > 0 -> {
+                                    AppStatusPill(
+                                        label = "$cancelledEntries Ausfall",
+                                        color = StatusCancelled,
+                                        icon = Icons.Rounded.Warning,
+                                        filled = true
+                                    )
+                                }
+                                changedEntries > 0 -> {
+                                    AppStatusPill(
+                                        label = "$changedEntries Änderung${if (changedEntries > 1) "en" else ""}",
+                                        color = StatusSubstitution,
+                                        icon = Icons.Rounded.SwapHoriz
+                                    )
+                                }
+                                totalEntries > 0 -> {
+                                    AppStatusPill(
+                                        label = "$totalEntries Stunden",
+                                        color = StatusNormal,
+                                        icon = Icons.Rounded.CheckCircle
+                                    )
+                                }
+                                planDate.isBlank() -> {
+                                    Text(
+                                        text = "IServ amgsnet.de",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                navigationIcon = {
+                    if (viewMode == VIEW_MODE_WEB) {
+                        IconButton(
+                            onClick = {
+                                if (canGoBack) webView?.goBack() else viewMode = VIEW_MODE_NATIVE
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Zurück"
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { triggerFilter(true) }) {
+                        Icon(
+                            imageVector = Icons.Rounded.FilterAlt,
+                            contentDescription = "Stundenplan-Filter erneut anwenden"
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            loadErrorMessage = null
+                            webView?.reload()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Seite neu laden"
+                        )
+                    }
+                    IconButton(onClick = { showSettingsSheet = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Einstellungen öffnen"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                )
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            // ── Active Courses Strip ──
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xxs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                    ) {
+                        Text(
+                            text = "Kurse",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        courses.forEach { c ->
+                            InputChip(
+                                selected = true,
+                                onClick = {},
+                                shape = RoundedCornerShape(AppRadius.sm),
+                                label = {
+                                    Text(
+                                        text = c,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Kurs $c entfernen",
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable {
+                                                prefsManager.removeCourse(c)
+                                                courses = prefsManager.courses
+                                                triggerFilter(false)
+                                                scope.launch {
+                                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                                    snackbarHostState.showSnackbar(
+                                                        message = "Kurs „$c“ entfernt",
+                                                        duration = SnackbarDuration.Short
+                                                    )
+                                                }
+                                            }
+                                    )
+                                }
+                            )
+                        }
+
+                        AssistChip(
+                            onClick = onNavigateToSetup,
+                            shape = RoundedCornerShape(AppRadius.sm),
+                            label = {
+                                Text(
+                                    text = "Verwalten",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(AppSizes.iconSmall)
+                                )
+                            }
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                }
+            }
+
+            // ── Mode Switch Bar (shown once off login screen) ──
+            if (!isAuthPage) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm),
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val planLabel = if (weeklyLessons.isNotEmpty()) {
+                                "Mein Plan (${weeklyLessons.size})"
+                            } else {
+                                "Mein Plan"
+                            }
+                            AppSegmentedSwitch(
+                                selectedIndex = viewMode,
+                                options = listOf(
+                                    planLabel to Icons.Rounded.CalendarMonth,
+                                    "IServ Plan" to Icons.Rounded.Language
+                                ),
+                                onSelect = { idx ->
+                                    if (idx == VIEW_MODE_NATIVE && weeklyLessons.isEmpty()) {
+                                        triggerFilter(false)
+                                    }
+                                    viewMode = idx
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            if (scannedSlots == 0 && viewMode == VIEW_MODE_WEB) {
+                                FilledTonalButton(
+                                    onClick = { jumpToPlanInWeb() },
+                                    shape = RoundedCornerShape(AppRadius.sm),
+                                    contentPadding = PaddingValues(
+                                        horizontal = AppSpacing.md,
+                                        vertical = 0.dp
+                                    ),
+                                    modifier = Modifier.height(AppSizes.compactButtonHeight)
+                                ) {
+                                    Text(
+                                        text = "Zum Plan",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                    Spacer(modifier = Modifier.width(AppSpacing.xxs))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        )
+                    }
+                }
+            }
+
+            // ── Loading Indicator ──
+            AnimatedVisibility(
+                visible = isLoading,
+                enter = fadeIn(tween(AppAnim.fastMs)),
+                exit = fadeOut(tween(AppAnim.fastMs))
+            ) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            }
+
+            // ── Main Content Area ──
+            Box(modifier = Modifier.weight(1f)) {
+                // Keep WebView mounted so session cookies, AJAX & state stay alive
+                AndroidView(
+                    factory = { ctx ->
+                        if (isDebuggable) {
+                            WebView.setWebContentsDebuggingEnabled(true)
+                        }
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                setSupportZoom(true)
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                loadWithOverviewMode = true
+                                useWideViewPort = true
+                                cacheMode = WebSettings.LOAD_DEFAULT
+                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            }
+
+                            val cookieManager = CookieManager.getInstance()
+                            cookieManager.setAcceptCookie(true)
+                            cookieManager.setAcceptThirdPartyCookies(this, true)
+
+                            addJavascriptInterface(object {
+                                @JavascriptInterface
+                                fun onFilterResult(json: String) {
+                                    val stats = PlanParser.parseFilterStats(json)
+                                    Log.i(
+                                        TAG,
+                                        "FilterResult url=$currentUrl total=${stats.total} " +
+                                            "cancelled=${stats.cancelled} changed=${stats.changed} " +
+                                            "scanned=${stats.scanned} date=${stats.date}"
+                                    )
+                                    post {
+                                        totalEntries = stats.total
+                                        cancelledEntries = stats.cancelled
+                                        changedEntries = stats.changed
+                                        scannedSlots = stats.scanned
+                                        if (stats.date.isNotBlank()) {
+                                            planDate = stats.date
+                                        }
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onWeeklyPlanExtracted(json: String) {
+                                    val parsed = PlanParser.parseWeeklyLessons(json)
+                                    Log.i(TAG, "Extracted ${parsed.size} filtered lessons")
+                                    post {
+                                        weeklyLessons = parsed
+                                        if (parsed.isNotEmpty()) {
+                                            autoNavPending = false
+                                        }
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onDiscoveredCourses(json: String) {
+                                    val list = PlanParser.parseDiscoveredCourses(json)
+                                    if (list.isNotEmpty()) {
+                                        prefsManager.discoveredCourses = list
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onRichCoursesDiscovered(json: String) {
+                                    if (json.isNotBlank() && json != "[]") {
+                                        prefsManager.discoveredSuggestionsJson = json
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onDiagnostic(json: String) {
+                                    Log.i(TAG, "Diagnostic: $json")
+                                }
+
+                                @JavascriptInterface
+                                fun onBannerClick() {
+                                    post {
+                                        if (weeklyLessons.isNotEmpty()) {
+                                            viewMode = if (viewMode == VIEW_MODE_WEB) VIEW_MODE_NATIVE else VIEW_MODE_WEB
+                                        } else {
+                                            showSettingsSheet = true
+                                        }
+                                    }
+                                }
+                            }, "AndroidBridge")
+
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                                    if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                        Log.e(TAG, "WebConsole: ${msg.message()} (${msg.lineNumber()})")
+                                    }
+                                    return super.onConsoleMessage(msg)
+                                }
+                            }
+
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                                    super.onPageStarted(view, url, favicon)
+                                    isLoading = true
+                                    loadErrorMessage = null
+                                    currentUrl = url
+                                }
+
+                                override fun onPageFinished(view: WebView, url: String) {
+                                    super.onPageFinished(view, url)
+                                    isLoading = false
+                                    currentUrl = url
+                                    canGoBack = view.canGoBack()
+                                    Log.i(TAG, "onPageFinished: $url")
+
+                                    val isAuth = url.contains("/login") || url.contains("/auth/auth")
+                                    if (!isAuth) {
+                                        if (autoNav && !hasAutoNavigated &&
+                                            !url.contains("/timetable") && !url.contains("/plan")
+                                        ) {
+                                            hasAutoNavigated = true
+                                            autoNavPending = true
+                                            view.evaluateJavascript(
+                                                JsInjector.buildSmartNavigateToPlanScript()
+                                            ) { navResult ->
+                                                Log.i(TAG, "AutoNav: $navResult")
+                                                if (navResult != "true") {
+                                                    autoNavPending = false
+                                                }
+                                            }
+                                        } else if (url.contains("/timetable") || url.contains("/plan")) {
+                                            autoNavPending = false
+                                        }
+                                        triggerFilter(false)
+                                    } else {
+                                        autoNavPending = false
+                                    }
+                                }
+
+                                override fun doUpdateVisitedHistory(
+                                    view: WebView,
+                                    url: String,
+                                    isReload: Boolean
+                                ) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    currentUrl = url
+                                    canGoBack = view.canGoBack()
+                                    if (!url.contains("/login") && !url.contains("/auth/auth")) {
+                                        triggerFilter(false)
+                                    }
+                                }
+
+                                override fun onPageCommitVisible(view: WebView, url: String) {
+                                    super.onPageCommitVisible(view, url)
+                                    if (!url.contains("/login") && !url.contains("/auth/auth")) {
+                                        triggerFilter(false)
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView,
+                                    request: WebResourceRequest,
+                                    error: WebResourceError
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    if (request.isForMainFrame) {
+                                        isLoading = false
+                                        autoNavPending = false
+                                        val desc = error.description?.toString().orEmpty()
+                                        loadErrorMessage = if (desc.isNotBlank()) {
+                                            "Verbindung zu IServ fehlgeschlagen ($desc)."
+                                        } else {
+                                            "Verbindung zu IServ fehlgeschlagen. Bitte prüfe deine Internetverbindung."
+                                        }
+                                    }
+                                }
+                            }
+
+                            loadUrl("$baseUrl/iserv/login")
+                            webView = this
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Friendly Main-Frame Error Overlay
+                if (loadErrorMessage != null && (!showingNativePlan || weeklyLessons.isEmpty())) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(AppSpacing.xl),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AppStateCard(
+                            icon = Icons.Rounded.WifiOff,
+                            title = "IServ konnte nicht geladen werden",
+                            subtitle = loadErrorMessage.orEmpty(),
+                            actionLabel = "Erneut versuchen",
+                            onAction = {
+                                loadErrorMessage = null
+                                webView?.reload()
+                            },
+                            secondaryActionLabel = if (weeklyLessons.isNotEmpty()) {
+                                "Zu Mein Plan"
+                            } else {
+                                null
+                            },
+                            onSecondaryAction = if (weeklyLessons.isNotEmpty()) {
+                                { viewMode = VIEW_MODE_NATIVE }
+                            } else {
+                                null
+                            },
+                            isError = true,
+                            modifier = Modifier.widthIn(max = AppSizes.maxContentWidth)
+                        )
+                    }
+                } else if (showingNativePlan) {
+                    NativeWeeklyPlanView(
+                        lessons = weeklyLessons,
+                        isLoading = isLoading || autoNavPending,
+                        planDate = planDate,
+                        cancelledCount = cancelledEntries,
+                        courses = courses,
+                        onSwitchToWeb = { viewMode = VIEW_MODE_WEB },
+                        onJumpToPlan = {
+                            viewMode = VIEW_MODE_WEB
+                            jumpToPlanInWeb()
+                        },
+                        onEditCourses = onNavigateToSetup,
+                        onClickWebButton = { label ->
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar(
+                                    message = "Lade „$label“...",
+                                    duration = SnackbarDuration.Short
+                                )
+                            }
+                            webView?.evaluateJavascript(
+                                """
+                                (function(){
+                                    var btns = document.querySelectorAll('a, button');
+                                    for (var i = 0; i < btns.length; i++) {
+                                        if ((btns[i].textContent || '').trim().toLowerCase().indexOf('${label.lowercase()}') !== -1) {
+                                            btns[i].click();
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                })();
+                                """.trimIndent(),
+                                null
+                            )
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSettingsSheet) {
+        SettingsSheet(
+            darkMode = darkMode,
+            hideNav = hideNav,
+            autoNav = autoNav,
+            onDarkModeChange = {
+                darkMode = it
+                prefsManager.darkModeSkin = it
+                triggerFilter(false)
+            },
+            onHideNavChange = {
+                hideNav = it
+                prefsManager.hideNavigation = it
+                triggerFilter(false)
+            },
+            onAutoNavChange = {
+                autoNav = it
+                prefsManager.autoNavigateToPlan = it
+            },
+            onDismiss = { showSettingsSheet = false },
+            onReload = {
+                showSettingsSheet = false
+                triggerFilter(true)
+            },
+            onEditCourses = {
+                showSettingsSheet = false
+                onNavigateToSetup()
+            }
+        )
+    }
+}
+
+@Composable
+private fun NativeWeeklyPlanView(
+    lessons: List<Lesson>,
+    isLoading: Boolean,
+    planDate: String,
+    cancelledCount: Int,
+    courses: List<String>,
+    onSwitchToWeb: () -> Unit,
+    onJumpToPlan: () -> Unit,
+    onEditCourses: () -> Unit,
+    onClickWebButton: (String) -> Unit
+) {
+    val availableDays = remember(lessons) {
+        PlanParser.buildAvailableDays(lessons)
+    }
+
+    val preferredDay = remember(availableDays, planDate) {
+        PlanParser.resolvePreferredDay(availableDays, planDate)
+    }
+
+    var hasUserPickedDay by remember { mutableStateOf(false) }
+    var selectedDay by remember { mutableStateOf(preferredDay) }
+
+    LaunchedEffect(availableDays, preferredDay) {
+        if (!hasUserPickedDay || selectedDay !in availableDays) {
+            selectedDay = preferredDay
+        }
+    }
+
+    val dayLessons = remember(lessons, selectedDay, availableDays) {
+        lessons
+            .filter {
+                it.day.equals(selectedDay, ignoreCase = true) ||
+                    it.day.startsWith(selectedDay, ignoreCase = true) ||
+                    availableDays.size == 1
+            }
+            .sortedBy { PlanParser.resolvePeriodTime(it.period).sortMinutes }
+    }
+
+    val dayStartSummary = remember(dayLessons) {
+        PlanParser.summarizeDayStart(dayLessons)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .widthIn(max = AppSizes.maxContentWidth)
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.lg, vertical = AppSpacing.md)
+        ) {
+            // Cancellation Callout Card
+            if (cancelledCount > 0) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = AppSpacing.md),
+                    shape = RoundedCornerShape(AppRadius.lg),
+                    color = StatusCancelled.copy(alpha = 0.12f),
+                    border = BorderStroke(AppSizes.borderAccent, StatusCancelled.copy(alpha = 0.65f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(AppSpacing.md),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(StatusCancelled),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(AppSizes.iconMedium)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(AppSpacing.md))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (cancelledCount == 1) {
+                                    "1 Ausfall im aktuellen Plan"
+                                } else {
+                                    "$cancelledCount Ausfälle im aktuellen Plan"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = StatusCancelled
+                            )
+                            if (planDate.isNotBlank()) {
+                                Text(
+                                    text = planDate,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Weekday Selector Tabs (Equal width up to 5 days, scrollable if more)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(AppRadius.md),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(AppSizes.borderThin, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                val useEqualWidth = availableDays.size <= 5
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (useEqualWidth) Modifier else Modifier.horizontalScroll(rememberScrollState())
+                        )
+                        .padding(AppSpacing.xxs),
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs)
+                ) {
+                    availableDays.forEach { day ->
+                        val shortLabel = when (day) {
+                            "Montag" -> "Mo"
+                            "Dienstag" -> "Di"
+                            "Mittwoch" -> "Mi"
+                            "Donnerstag" -> "Do"
+                            "Freitag" -> "Fr"
+                            "Samstag" -> "Sa"
+                            else -> day
+                        }
+                        val isSelected = selectedDay == day
+                        val hasDayCancel = lessons.any {
+                            it.day == day && it.status == LessonStatus.CANCELLED
+                        }
+                        Surface(
+                            modifier = (if (useEqualWidth) Modifier.weight(1f) else Modifier.widthIn(min = 56.dp))
+                                .clip(RoundedCornerShape(AppRadius.sm))
+                                .clickable {
+                                    hasUserPickedDay = true
+                                    selectedDay = day
+                                }
+                                .semantics {
+                                    contentDescription = if (hasDayCancel) {
+                                        "$day, enthält Ausfall"
+                                    } else {
+                                        day
+                                    }
+                                },
+                            shape = RoundedCornerShape(AppRadius.sm),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                Color.Transparent
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(
+                                    horizontal = AppSpacing.sm,
+                                    vertical = AppSpacing.sm
+                                ),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = shortLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                                if (hasDayCancel) {
+                                    Spacer(modifier = Modifier.width(AppSpacing.xxs))
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            StatusCancelled
+                                        },
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+            // Week Switchers Mirroring IServ Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = { onClickWebButton("Diese Woche") },
+                    shape = RoundedCornerShape(AppRadius.sm),
+                    contentPadding = PaddingValues(horizontal = AppSpacing.md, vertical = 0.dp),
+                    modifier = Modifier.height(AppSizes.compactButtonHeight)
+                ) {
+                    Text("Diese Woche", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = { onClickWebButton("Nächste Woche") },
+                    shape = RoundedCornerShape(AppRadius.sm),
+                    contentPadding = PaddingValues(horizontal = AppSpacing.md, vertical = 0.dp),
+                    modifier = Modifier.height(AppSizes.compactButtonHeight)
+                ) {
+                    Text("Nächste Woche", style = MaterialTheme.typography.labelMedium)
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = onSwitchToWeb,
+                    contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp),
+                    modifier = Modifier.height(AppSizes.compactButtonHeight)
+                ) {
+                    Text("Web-Ansicht", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+            when {
+                isLoading && lessons.isEmpty() -> {
+                    AppSkeletonSchedule(modifier = Modifier.padding(top = AppSpacing.sm))
+                }
+                lessons.isEmpty() -> {
+                    AppStateCard(
+                        icon = Icons.AutoMirrored.Rounded.EventNote,
+                        title = "Noch kein Stundenplan geladen",
+                        subtitle = "Aktive Kurse: ${courses.joinToString(", ")}. Öffne in IServ den Punkt „Stundenplan“, damit deine Stunden automatisch extrahiert werden.",
+                        actionLabel = "Stundenplan in IServ öffnen",
+                        onAction = onJumpToPlan,
+                        secondaryActionLabel = "Kurse bearbeiten",
+                        onSecondaryAction = onEditCourses,
+                        modifier = Modifier.padding(top = AppSpacing.md)
+                    )
+                }
+                dayLessons.isEmpty() -> {
+                    AppStateCard(
+                        icon = Icons.Rounded.EventAvailable,
+                        title = "Keine Stunden am $selectedDay",
+                        subtitle = "Für deine ausgewählten Kurse stehen an diesem Wochentag keine Einträge im aktuellen Plan.",
+                        actionLabel = "In IServ-Ansicht prüfen",
+                        onAction = onSwitchToWeb,
+                        modifier = Modifier.padding(top = AppSpacing.md)
+                    )
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                        contentPadding = PaddingValues(bottom = AppSpacing.lg)
+                    ) {
+                        if (dayStartSummary != null) {
+                            item(key = "day_start_summary") {
+                                DayStartSummaryCard(
+                                    day = selectedDay,
+                                    summary = dayStartSummary
+                                )
+                            }
+                        }
+                        items(dayLessons) { lesson ->
+                            NativeLessonCard(lesson)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DayStartSummaryCard(
+    day: String,
+    summary: PlanParser.SchoolStartSummary
+) {
+    val accent = when {
+        summary.allCancelled -> StatusCancelled
+        summary.isDelayed -> MaterialTheme.colorScheme.primary
+        else -> StatusNormal
+    }
+    val icon = when {
+        summary.allCancelled -> Icons.Rounded.EventBusy
+        else -> Icons.Rounded.Schedule
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(AppRadius.md),
+        color = accent.copy(alpha = if (summary.isDelayed || summary.allCancelled) 0.12f else 0.08f),
+        border = BorderStroke(
+            width = if (summary.isDelayed || summary.allCancelled) AppSizes.borderAccent else AppSizes.borderThin,
+            color = accent.copy(alpha = if (summary.isDelayed || summary.allCancelled) 0.55f else 0.35f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(AppSizes.iconMedium)
+            )
+            Spacer(modifier = Modifier.width(AppSpacing.sm))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        summary.allCancelled -> "$day: Kein Unterricht (alles entfällt)"
+                        summary.isDelayed -> "Späterer Beginn: ab ${summary.startTime} Uhr (${summary.firstCourse})"
+                        else -> "Schulbeginn: ab ${summary.startTime} Uhr (${summary.firstCourse})"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = accent
+                )
+                if (summary.isDelayed) {
+                    Text(
+                        text = "Erste Stunde entfällt – Anwesenheit erst ab ${summary.startTime} Uhr nötig.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeLessonCard(lesson: Lesson) {
+    val isCancelled = lesson.status == LessonStatus.CANCELLED
+    val isSubst = lesson.status == LessonStatus.SUBSTITUTION
+    val isEva = lesson.status == LessonStatus.EVA
+    val isRoom = lesson.status == LessonStatus.ROOM_CHANGE || lesson.status == LessonStatus.SHIFTED
+
+    val bg = when {
+        isCancelled -> StatusCancelled.copy(alpha = 0.10f)
+        isSubst -> StatusSubstitution.copy(alpha = 0.10f)
+        isEva -> StatusEva.copy(alpha = 0.10f)
+        isRoom -> StatusRoomChange.copy(alpha = 0.10f)
+        else -> MaterialTheme.colorScheme.surface
+    }
+
+    val accent = when {
+        isCancelled -> StatusCancelled
+        isSubst -> StatusSubstitution
+        isEva -> StatusEva
+        isRoom -> StatusRoomChange
+        else -> StatusNormal
+    }
+
+    val borderColor = if (lesson.status == LessonStatus.NORMAL) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        accent.copy(alpha = 0.55f)
+    }
+
+    val timeInfo = remember(lesson.period) {
+        PlanParser.resolvePeriodTime(lesson.period)
+    }
+    val cleanedRoom = remember(lesson.room) {
+        lesson.room.replace("(???)", "").replace("???", "").trim()
+    }
+    val cleanedInfo = remember(lesson.info) {
+        lesson.info.replace("(???)", "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(AppRadius.md),
+        color = bg,
+        border = BorderStroke(
+            width = if (isCancelled) AppSizes.borderAccent else AppSizes.borderThin,
+            color = borderColor
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(AppSpacing.md),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                modifier = Modifier.width(78.dp),
+                shape = RoundedCornerShape(AppRadius.sm),
+                color = accent.copy(alpha = 0.14f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(
+                        horizontal = AppSpacing.xs,
+                        vertical = AppSpacing.sm
+                    ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    if (timeInfo.startTime.isNotBlank()) {
+                        Text(
+                            text = timeInfo.startTime,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            textDecoration = if (isCancelled) TextDecoration.LineThrough else TextDecoration.None,
+                            color = accent,
+                            maxLines = 1
+                        )
+                        if (timeInfo.endTime.isNotBlank()) {
+                            Text(
+                                text = "bis ${timeInfo.endTime}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                        if (timeInfo.periodLabel.isNotBlank()) {
+                            Text(
+                                text = timeInfo.periodLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = accent.copy(alpha = 0.9f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = timeInfo.periodLabel.ifBlank { lesson.period.ifBlank { "-" } },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = accent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(AppSpacing.md))
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)
+                ) {
+                    Text(
+                        text = lesson.course.ifBlank { "Kurs" },
+                        style = MaterialTheme.typography.titleMedium,
+                        textDecoration = if (isCancelled) TextDecoration.LineThrough else TextDecoration.None,
+                        color = if (isCancelled) StatusCancelled else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (cleanedRoom.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Room,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = cleanedRoom,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                if (cleanedInfo.isNotBlank()) {
+                    Text(
+                        text = cleanedInfo,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (lesson.status != LessonStatus.NORMAL) {
+                Spacer(modifier = Modifier.width(AppSpacing.sm))
+                val (label, icon) = when (lesson.status) {
+                    LessonStatus.CANCELLED -> "Ausfall" to Icons.Rounded.Cancel
+                    LessonStatus.SUBSTITUTION -> "Vertretung" to Icons.Rounded.SwapHoriz
+                    LessonStatus.EVA -> "EVA" to Icons.AutoMirrored.Rounded.Assignment
+                    LessonStatus.ROOM_CHANGE -> "Raum" to Icons.Rounded.MeetingRoom
+                    LessonStatus.SHIFTED -> "Verlegt" to Icons.Rounded.Schedule
+                    else -> "" to null
+                }
+                AppStatusPill(
+                    label = label,
+                    color = accent,
+                    icon = icon,
+                    filled = isCancelled
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsSheet(
+    darkMode: Boolean,
+    hideNav: Boolean,
+    autoNav: Boolean,
+    onDarkModeChange: (Boolean) -> Unit,
+    onHideNavChange: (Boolean) -> Unit,
+    onAutoNavChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    onReload: () -> Unit,
+    onEditCourses: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = AppRadius.xl, topEnd = AppRadius.xl),
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = AppSizes.maxContentWidth)
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.xxl)
+                    .padding(bottom = AppSpacing.xxl)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.md)
+                ) {
+                    Surface(
+                        modifier = Modifier.size(40.dp),
+                        shape = RoundedCornerShape(AppRadius.md),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(AppSizes.iconMedium)
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "Einstellungen",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        Text(
+                            text = "Darstellung und Navigation anpassen",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+
+                AppSettingsToggleRow(
+                    icon = Icons.Rounded.DarkMode,
+                    title = "Dark Mode Skin",
+                    subtitle = "Dunkler Hintergrund für die IServ-Website",
+                    checked = darkMode,
+                    onCheckedChange = onDarkModeChange
+                )
+
+                AppSettingsToggleRow(
+                    icon = Icons.Rounded.VisibilityOff,
+                    title = "IServ-Sidebar ausblenden",
+                    subtitle = "Mehr Platz für den Plan auf kleineren Bildschirmen",
+                    checked = hideNav,
+                    onCheckedChange = onHideNavChange
+                )
+
+                AppSettingsToggleRow(
+                    icon = Icons.AutoMirrored.Rounded.DirectionsRun,
+                    title = "Automatisch zum Stundenplan",
+                    subtitle = "Nach dem Login direkt zum Plan springen",
+                    checked = autoNav,
+                    onCheckedChange = onAutoNavChange
+                )
+
+                Spacer(modifier = Modifier.height(AppSpacing.md))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+
+                OutlinedButton(
+                    onClick = onEditCourses,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(AppSizes.buttonHeight),
+                    shape = RoundedCornerShape(AppRadius.md)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(AppSizes.iconMedium)
+                    )
+                    Spacer(modifier = Modifier.width(AppSpacing.sm))
+                    Text(
+                        text = "Meine Kurse verwalten",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+                Button(
+                    onClick = onReload,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(AppSizes.buttonHeight),
+                    shape = RoundedCornerShape(AppRadius.md)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(AppSizes.iconMedium)
+                    )
+                    Spacer(modifier = Modifier.width(AppSpacing.sm))
+                    Text(
+                        text = "Neu filtern & anwenden",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                }
+            }
+        }
+    }
+}
