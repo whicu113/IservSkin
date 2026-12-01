@@ -189,4 +189,43 @@ class PlanParserAndInjectorTest {
         val dateOnlyDays = listOf("01.12.2026", "02.12.2026")
         assertEquals("01.12.2026", PlanParser.resolvePreferredDay(dateOnlyDays, today = tuesday))
     }
+
+    @Test
+    fun `calculateNextWakeAlarm handles cancellations, lead time, and day rollovers`() {
+        val mondayTuesday = listOf(
+            com.monkee.iservplan.model.Lesson("Montag", "01 07:55 08:40", "ph", "ph", "", "1.03", LessonStatus.CANCELLED),
+            com.monkee.iservplan.model.Lesson("Montag", "03 09:45 11:15", "E1", "E1", "", "2.11", LessonStatus.NORMAL),
+            com.monkee.iservplan.model.Lesson("Dienstag", "01 07:55 08:40", "M3", "M3", "", "2.05", LessonStatus.NORMAL),
+            com.monkee.iservplan.model.Lesson("Mittwoch", "01 07:55 08:40", "EK", "EK", "", "2.11", LessonStatus.CANCELLED)
+        )
+
+        // Monday 06:00 -> 1st period cancelled, starts 09:45 minus 90 min = 08:15
+        val earlyMonday = java.time.LocalDateTime.of(2026, 11, 30, 6, 0)
+        val monAlarm = PlanParser.calculateNextWakeAlarm(mondayTuesday, leadMinutes = 90, now = earlyMonday)
+        assertEquals("08:15", monAlarm?.wakeTimeText)
+        assertEquals("Montag", monAlarm?.dayName)
+        assertEquals("09:45", monAlarm?.schoolStartTime)
+        assertEquals("E1", monAlarm?.firstCourse)
+        assertTrue(monAlarm?.isDelayedByCancellation == true)
+
+        // Monday 20:00 -> past Monday wake, schedules Tuesday 07:55 - 90 min = 06:25
+        val mondayNight = java.time.LocalDateTime.of(2026, 11, 30, 20, 0)
+        val tueAlarm = PlanParser.calculateNextWakeAlarm(mondayTuesday, leadMinutes = 90, now = mondayNight)
+        assertEquals("06:25", tueAlarm?.wakeTimeText)
+        assertEquals("Dienstag", tueAlarm?.dayName)
+        assertEquals("07:55", tueAlarm?.schoolStartTime)
+        assertFalse(tueAlarm?.isDelayedByCancellation == true)
+
+        // Tuesday evening -> Wednesday is fully cancelled, skips to next Monday!
+        val tuesdayNight = java.time.LocalDateTime.of(2026, 12, 1, 20, 0)
+        val skipWed = PlanParser.calculateNextWakeAlarm(mondayTuesday, leadMinutes = 90, now = tuesdayNight)
+        assertEquals("Montag", skipWed?.dayName)
+        assertEquals("08:15", skipWed?.wakeTimeText)
+
+        // Round-trip serialization preserves fields cleanly
+        val roundTripped = PlanParser.parseWeeklyLessons(PlanParser.lessonsToJson(mondayTuesday))
+        assertEquals(mondayTuesday.size, roundTripped.size)
+        assertEquals("03 09:45 11:15", roundTripped[1].period)
+        assertEquals(LessonStatus.CANCELLED, roundTripped[0].status)
+    }
 }

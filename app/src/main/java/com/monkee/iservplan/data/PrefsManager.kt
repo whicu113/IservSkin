@@ -3,6 +3,7 @@ package com.monkee.iservplan.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.monkee.iservplan.model.CourseSuggestion
+import com.monkee.iservplan.model.Lesson
 
 /**
  * Manages user preferences: saved courses, settings, and discovered courses from IServ.
@@ -95,6 +96,39 @@ class PrefsManager(context: Context) {
         get() = prefs.getString(KEY_ISERV_URL, DEFAULT_ISERV_URL) ?: DEFAULT_ISERV_URL
         set(value) = prefs.edit().putString(KEY_ISERV_URL, value).apply()
 
+    // ── Smart School Alarm & Cached Plan ─────────────────────────────────
+
+    var alarmEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ALARM_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_ALARM_ENABLED, value).apply()
+
+    var alarmLeadMinutes: Int
+        get() = prefs.getInt(KEY_ALARM_LEAD_MINUTES, DEFAULT_ALARM_LEAD_MINUTES)
+        set(value) = prefs.edit().putInt(KEY_ALARM_LEAD_MINUTES, value.coerceIn(0, 300)).apply()
+
+    var cachedWeeklyLessonsJson: String
+        get() = prefs.getString(KEY_CACHED_LESSONS, "[]") ?: "[]"
+        set(value) = prefs.edit().putString(KEY_CACHED_LESSONS, value).apply()
+
+    var cachedPlanDate: String
+        get() = prefs.getString(KEY_CACHED_PLAN_DATE, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CACHED_PLAN_DATE, value).apply()
+
+    fun saveWeeklyPlan(lessons: List<Lesson>, planDate: String) {
+        prefs.edit()
+            .putString(KEY_CACHED_LESSONS, PlanParser.lessonsToJson(lessons))
+            .apply {
+                if (planDate.isNotBlank()) {
+                    putString(KEY_CACHED_PLAN_DATE, planDate)
+                }
+            }
+            .apply()
+    }
+
+    fun getCachedWeeklyLessons(): List<Lesson> {
+        return PlanParser.parseWeeklyLessons(cachedWeeklyLessonsJson)
+    }
+
     companion object {
         private const val KEY_COURSES = "courses_list"
         private const val KEY_DISCOVERED = "discovered_courses_list"
@@ -104,7 +138,12 @@ class PrefsManager(context: Context) {
         private const val KEY_HIDE_NAV = "hide_navigation"
         private const val KEY_AUTO_NAV = "auto_navigate_plan"
         private const val KEY_ISERV_URL = "iserv_base_url"
+        private const val KEY_ALARM_ENABLED = "alarm_enabled"
+        private const val KEY_ALARM_LEAD_MINUTES = "alarm_lead_minutes"
+        private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
+        private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
 
         const val DEFAULT_ISERV_URL = "https://amgsnet.de"
+        const val DEFAULT_ALARM_LEAD_MINUTES = 90
     }
 }

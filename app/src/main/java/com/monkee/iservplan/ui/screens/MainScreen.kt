@@ -1,16 +1,23 @@
 package com.monkee.iservplan.ui.screens
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,6 +34,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Assignment
 import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -43,6 +51,11 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.monkee.iservplan.alarm.SchoolAlarmScheduler
 import com.monkee.iservplan.data.JsInjector
 import com.monkee.iservplan.data.PlanParser
 import com.monkee.iservplan.data.PrefsManager
@@ -103,8 +116,57 @@ fun MainScreen(
     var weeklyLessons by remember { mutableStateOf<List<Lesson>>(emptyList()) }
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var alarmEnabled by remember { mutableStateOf(prefsManager.alarmEnabled) }
+    var alarmLeadMinutes by remember { mutableIntStateOf(prefsManager.alarmLeadMinutes) }
+    var alarmSyncState by remember {
+        mutableStateOf(SchoolAlarmScheduler.syncAlarm(context, prefsManager))
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val updateAlarmConfig: (Boolean, Int, List<Lesson>?) -> Unit = { enabled, leadMins, lessonsOverride ->
+        alarmEnabled = enabled
+        alarmLeadMinutes = leadMins.coerceIn(0, 300)
+        prefsManager.alarmEnabled = enabled
+        prefsManager.alarmLeadMinutes = alarmLeadMinutes
+        alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+            context = context,
+            prefsManager = prefsManager,
+            lessonsOverride = lessonsOverride ?: weeklyLessons.takeIf { it.isNotEmpty() }
+        )
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        updateAlarmConfig(true, alarmLeadMinutes, null)
+    }
+
+    val exactAlarmLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+            context = context,
+            prefsManager = prefsManager,
+            lessonsOverride = weeklyLessons.takeIf { it.isNotEmpty() }
+        )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+                    context = context,
+                    prefsManager = prefsManager,
+                    lessonsOverride = weeklyLessons.takeIf { it.isNotEmpty() }
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val triggerFilter: (Boolean) -> Unit = { showToast ->
         if (courses.isNotEmpty()) {
@@ -474,6 +536,12 @@ fun MainScreen(
                                         weeklyLessons = parsed
                                         if (parsed.isNotEmpty()) {
                                             autoNavPending = false
+                                            prefsManager.saveWeeklyPlan(parsed, planDate)
+                                            alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+                                                context = context,
+                                                prefsManager = prefsManager,
+                                                lessonsOverride = parsed
+                                            )
                                         }
                                     }
                                 }
@@ -643,6 +711,47 @@ fun MainScreen(
                         planDate = planDate,
                         cancelledCount = cancelledEntries,
                         courses = courses,
+                        alarmEnabled = alarmEnabled,
+                        alarmLeadMinutes = alarmLeadMinutes,
+                        alarmSyncState = alarmSyncState,
+                        onAlarmToggle = { enable ->
+                            if (enable) {
+                                val needsNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.POST_NOTIFICATIONS
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                if (needsNotif) {
+                                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    updateAlarmConfig(true, alarmLeadMinutes, null)
+                                }
+                                if (!SchoolAlarmScheduler.canScheduleExactAlarms(context)) {
+                                    exactAlarmLauncher.launch(
+                                        SchoolAlarmScheduler.buildExactAlarmSettingsIntent(context)
+                                    )
+                                }
+                            } else {
+                                updateAlarmConfig(false, alarmLeadMinutes, null)
+                            }
+                        },
+                        onAlarmLeadChange = { newLead ->
+                            updateAlarmConfig(alarmEnabled, newLead, null)
+                        },
+                        onRequestExactAlarmPermission = {
+                            exactAlarmLauncher.launch(
+                                SchoolAlarmScheduler.buildExactAlarmSettingsIntent(context)
+                            )
+                        },
+                        onOpenSystemClock = { plan ->
+                            try {
+                                context.startActivity(SchoolAlarmScheduler.buildSystemClockIntent(plan))
+                            } catch (_: Exception) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Keine System-Uhren-App gefunden")
+                                }
+                            }
+                        },
                         onSwitchToWeb = { viewMode = VIEW_MODE_WEB },
                         onJumpToPlan = {
                             viewMode = VIEW_MODE_WEB
@@ -718,6 +827,13 @@ private fun NativeWeeklyPlanView(
     planDate: String,
     cancelledCount: Int,
     courses: List<String>,
+    alarmEnabled: Boolean,
+    alarmLeadMinutes: Int,
+    alarmSyncState: SchoolAlarmScheduler.AlarmSyncState,
+    onAlarmToggle: (Boolean) -> Unit,
+    onAlarmLeadChange: (Int) -> Unit,
+    onRequestExactAlarmPermission: () -> Unit,
+    onOpenSystemClock: (PlanParser.WakeAlarmPlan) -> Unit,
     onSwitchToWeb: () -> Unit,
     onJumpToPlan: () -> Unit,
     onEditCourses: () -> Unit,
@@ -983,6 +1099,21 @@ private fun NativeWeeklyPlanView(
                                 )
                             }
                         }
+                        item(key = "school_alarm_card") {
+                            val previewPlan = remember(lessons, alarmLeadMinutes) {
+                                PlanParser.calculateNextWakeAlarm(lessons, alarmLeadMinutes)
+                            }
+                            SchoolAlarmControlCard(
+                                alarmEnabled = alarmEnabled,
+                                leadMinutes = alarmLeadMinutes,
+                                syncState = alarmSyncState,
+                                previewPlan = previewPlan,
+                                onToggle = onAlarmToggle,
+                                onLeadChange = onAlarmLeadChange,
+                                onRequestPermission = onRequestExactAlarmPermission,
+                                onOpenSystemClock = onOpenSystemClock
+                            )
+                        }
                         items(dayLessons) { lesson ->
                             NativeLessonCard(lesson)
                         }
@@ -1046,6 +1177,236 @@ private fun DayStartSummaryCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+    }
+}
+
+private fun formatLeadTimeLabel(minutes: Int): String {
+    val h = minutes / 60
+    val m = minutes % 60
+    return when {
+        h > 0 && m > 0 -> "${h}h ${m}m"
+        h > 0 -> "${h} Std."
+        else -> "$m Min."
+    }
+}
+
+@Composable
+private fun SchoolAlarmControlCard(
+    alarmEnabled: Boolean,
+    leadMinutes: Int,
+    syncState: SchoolAlarmScheduler.AlarmSyncState,
+    previewPlan: PlanParser.WakeAlarmPlan?,
+    onToggle: (Boolean) -> Unit,
+    onLeadChange: (Int) -> Unit,
+    onRequestPermission: () -> Unit,
+    onOpenSystemClock: (PlanParser.WakeAlarmPlan) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val activePlan = when (syncState) {
+        is SchoolAlarmScheduler.AlarmSyncState.Scheduled -> syncState.plan
+        is SchoolAlarmScheduler.AlarmSyncState.NeedsExactAlarmPermission -> syncState.plan
+        else -> previewPlan
+    }
+    val needsPermission = syncState is SchoolAlarmScheduler.AlarmSyncState.NeedsExactAlarmPermission
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(AppRadius.md),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (needsPermission) AppSizes.borderAccent else AppSizes.borderThin,
+            color = when {
+                needsPermission -> StatusSubstitution
+                alarmEnabled -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
+        )
+    ) {
+        Column(modifier = Modifier.padding(AppSpacing.md)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(AppRadius.sm),
+                    color = if (alarmEnabled) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (alarmEnabled) Icons.Rounded.Alarm else Icons.Rounded.AlarmOff,
+                            contentDescription = null,
+                            tint = if (alarmEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(AppSizes.iconMedium)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(AppSpacing.md))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    val headline = when {
+                        alarmEnabled && needsPermission -> "Berechtigung für Wecker nötig"
+                        alarmEnabled && activePlan != null ->
+                            "Wecker: ${activePlan.dayName}, ${activePlan.wakeTimeText} Uhr"
+                        alarmEnabled -> "Schul-Wecker aktiv (kein Termin)"
+                        else -> "Schul-Wecker"
+                    }
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = when {
+                        activePlan != null -> {
+                            val tag = if (activePlan.isDelayedByCancellation) " · Ausfall berücksichtigt" else ""
+                            "${formatLeadTimeLabel(leadMinutes)} vor ${activePlan.firstCourse} (${activePlan.schoolStartTime})$tag"
+                        }
+                        else -> "Vorlauf: ${formatLeadTimeLabel(leadMinutes)} vor Schulbeginn"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                IconButton(onClick = { expanded = !expanded }) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Wecker-Optionen zuklappen" else "Wecker-Optionen aufklappen"
+                    )
+                }
+
+                Switch(
+                    checked = alarmEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable) expanded = true
+                        onToggle(enable)
+                    }
+                )
+            }
+
+            if (needsPermission && alarmEnabled) {
+                Spacer(modifier = Modifier.height(AppSpacing.sm))
+                OutlinedButton(
+                    onClick = onRequestPermission,
+                    shape = RoundedCornerShape(AppRadius.sm),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.NotificationsActive,
+                        contentDescription = null,
+                        modifier = Modifier.size(AppSizes.iconSmall)
+                    )
+                    Spacer(modifier = Modifier.width(AppSpacing.xs))
+                    Text("Exakte Alarme in Android erlauben")
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(AppAnim.fastMs)) + fadeIn(tween(AppAnim.fastMs)),
+                exit = shrinkVertically(tween(AppAnim.fastMs)) + fadeOut(tween(AppAnim.fastMs))
+            ) {
+                Column(modifier = Modifier.padding(top = AppSpacing.md)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Vorlauf vor Schulbeginn",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "${formatLeadTimeLabel(leadMinutes)} ($leadMinutes Min.)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(45 to "45m", 60 to "1 Std.", 90 to "1,5 Std.", 120 to "2 Std.").forEach { (mins, label) ->
+                            FilterChip(
+                                selected = leadMinutes == mins,
+                                onClick = { onLeadChange(mins) },
+                                shape = RoundedCornerShape(AppRadius.sm),
+                                label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+                            )
+                        }
+                        FilledTonalIconButton(
+                            onClick = { onLeadChange((leadMinutes - 5).coerceAtLeast(10)) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Remove,
+                                contentDescription = "5 Minuten weniger Vorlauf",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        FilledTonalIconButton(
+                            onClick = { onLeadChange((leadMinutes + 5).coerceAtMost(240)) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "5 Minuten mehr Vorlauf",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
+                    if (activePlan != null) {
+                        Spacer(modifier = Modifier.height(AppSpacing.xs))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { onOpenSystemClock(activePlan) },
+                                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(AppSizes.iconSmall)
+                                )
+                                Spacer(modifier = Modifier.width(AppSpacing.xs))
+                                Text(
+                                    text = "In System-Uhr anlegen",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

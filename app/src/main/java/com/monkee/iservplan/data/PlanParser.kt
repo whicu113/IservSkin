@@ -7,6 +7,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
@@ -32,8 +35,20 @@ object PlanParser {
     data class SchoolStartSummary(
         val startTime: String = "",
         val firstCourse: String = "",
+        val firstRoom: String = "",
         val isDelayed: Boolean = false,
         val allCancelled: Boolean = false
+    )
+
+    data class WakeAlarmPlan(
+        val wakeDateTime: LocalDateTime,
+        val wakeEpochMillis: Long,
+        val wakeTimeText: String,
+        val dayName: String,
+        val schoolStartTime: String,
+        val firstCourse: String,
+        val room: String,
+        val isDelayedByCancellation: Boolean
     )
 
     private val AMGS_PERIOD_TIMES: Map<Int, Pair<String, String>> = mapOf(
@@ -178,9 +193,102 @@ object PlanParser {
         return SchoolStartSummary(
             startTime = firstActive.second.startTime,
             firstCourse = firstActive.first.course.ifBlank { "Unterricht" },
+            firstRoom = firstActive.first.room.replace("(???)", "").replace("???", "").trim(),
             isDelayed = cancelledEarlier,
             allCancelled = false
         )
+    }
+
+    /**
+     * Calculates the next future wake-up alarm time based on extracted lessons and desired lead time
+     * (e.g. 90 minutes before first active lesson). Automatically skips fully cancelled days and weekends.
+     */
+    fun calculateNextWakeAlarm(
+        lessons: List<Lesson>,
+        leadMinutes: Int,
+        now: LocalDateTime = LocalDateTime.now(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): WakeAlarmPlan? {
+        if (lessons.isEmpty()) return null
+        val safeLead = leadMinutes.coerceIn(0, 300)
+        val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
+        val shortDateFmt = DateTimeFormatter.ofPattern("dd.MM")
+
+        for (offset in 0..7) {
+            val date = now.toLocalDate().plusDays(offset.toLong())
+            if (date.dayOfWeek == DayOfWeek.SUNDAY) continue
+
+            val germanDay = when (date.dayOfWeek) {
+                DayOfWeek.MONDAY -> "Montag"
+                DayOfWeek.TUESDAY -> "Dienstag"
+                DayOfWeek.WEDNESDAY -> "Mittwoch"
+                DayOfWeek.THURSDAY -> "Donnerstag"
+                DayOfWeek.FRIDAY -> "Freitag"
+                DayOfWeek.SATURDAY -> "Samstag"
+                DayOfWeek.SUNDAY -> continue
+            }
+
+            if (date.dayOfWeek == DayOfWeek.SATURDAY &&
+                lessons.none { it.day.startsWith("Samstag", ignoreCase = true) }
+            ) {
+                continue
+            }
+
+            val shortDate = date.format(shortDateFmt)
+            val dayLessons = lessons.filter { lesson ->
+                val d = lesson.day.trim()
+                d.equals(germanDay, ignoreCase = true) ||
+                    d.startsWith(germanDay, ignoreCase = true) ||
+                    d.contains(shortDate)
+            }
+            if (dayLessons.isEmpty()) continue
+
+            val summary = summarizeDayStart(dayLessons) ?: continue
+            if (summary.allCancelled || summary.startTime.isBlank()) continue
+
+            val startLocal = try {
+                LocalTime.parse(summary.startTime, timeFmt)
+            } catch (_: Exception) {
+                continue
+            }
+
+            val schoolStartDt = LocalDateTime.of(date, startLocal)
+            val wakeDt = schoolStartDt.minusMinutes(safeLead.toLong())
+            if (!wakeDt.isAfter(now)) continue
+
+            val epochMillis = wakeDt.atZone(zoneId).toInstant().toEpochMilli()
+            return WakeAlarmPlan(
+                wakeDateTime = wakeDt,
+                wakeEpochMillis = epochMillis,
+                wakeTimeText = wakeDt.toLocalTime().format(timeFmt),
+                dayName = germanDay,
+                schoolStartTime = summary.startTime,
+                firstCourse = summary.firstCourse,
+                room = summary.firstRoom,
+                isDelayedByCancellation = summary.isDelayed
+            )
+        }
+        return null
+    }
+
+    /**
+     * Serializes weekly lessons cleanly so PrefsManager can persist them for offline/boot alarm sync.
+     */
+    fun lessonsToJson(lessons: List<Lesson>): String {
+        val arr = JSONArray()
+        lessons.forEach { l ->
+            arr.put(
+                JSONObject().apply {
+                    put("day", l.day)
+                    put("period", l.period)
+                    put("course", l.course)
+                    put("room", l.room)
+                    put("status", l.status.name)
+                    put("info", l.info)
+                }
+            )
+        }
+        return arr.toString()
     }
 
     private val CORE_WEEKDAYS = listOf("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag")
