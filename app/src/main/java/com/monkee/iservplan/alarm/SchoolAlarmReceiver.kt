@@ -48,12 +48,30 @@ class SchoolAlarmReceiver : BroadcastReceiver() {
                 )
             }
 
+            SchoolAlarmScheduler.ACTION_BREAK_NOTIFY -> {
+                SchoolAlarmScheduler.postBreakNotification(
+                    context = context,
+                    prefsManager = PrefsManager(context),
+                    nextStart = intent.getStringExtra(SchoolAlarmScheduler.EXTRA_SCHOOL_START).orEmpty(),
+                    nextCourse = intent.getStringExtra(SchoolAlarmScheduler.EXTRA_COURSE).orEmpty(),
+                    nextRoom = intent.getStringExtra(SchoolAlarmScheduler.EXTRA_ROOM).orEmpty(),
+                    statusName = intent.getStringExtra(SchoolAlarmScheduler.EXTRA_STATUS_NAME).orEmpty(),
+                    cancelAtMillis = intent.getLongExtra(SchoolAlarmScheduler.EXTRA_CANCEL_AT_MILLIS, 0L)
+                )
+            }
+
+            SchoolAlarmScheduler.ACTION_BREAK_EXPIRE -> {
+                SchoolAlarmScheduler.handleBreakExpired(context, PrefsManager(context))
+            }
+
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
-                SchoolAlarmScheduler.syncAlarm(context, PrefsManager(context))
+                val prefs = PrefsManager(context)
+                SchoolAlarmScheduler.syncAlarm(context, prefs)
+                SchoolAlarmScheduler.syncBreakReminder(context, prefs)
             }
         }
     }

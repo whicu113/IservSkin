@@ -244,4 +244,43 @@ class PlanParserAndInjectorTest {
         ).atZone(zone).toLocalDateTime()
         assertEquals(java.time.LocalDateTime.of(2026, 12, 2, 22, 0), nextNight)
     }
+
+    @Test
+    fun `calculateNextBreakNotification triggers only after prior lesson and expires 5m after start`() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val lessons = listOf(
+            // Period 1 cancelled -> E1 at 09:45 is first active lesson (must NOT trigger break before E1!)
+            com.monkee.iservplan.model.Lesson("Montag", "01 07:55 08:40", "EK", "EK", "", "2.11", LessonStatus.CANCELLED),
+            com.monkee.iservplan.model.Lesson("Montag", "03 09:45 10:30", "E1", "E1", "", "2.11", LessonStatus.NORMAL),
+            // Back-to-back period 4 (0 min gap -> must NOT fire inside Doppelstunde!)
+            com.monkee.iservplan.model.Lesson("Montag", "04 10:30 11:15", "E1", "E1", "", "2.11", LessonStatus.NORMAL),
+            // Period 5 starts 11:30 -> 15 min break after E1 ends at 11:15 -> notify 11:15, cancel 11:35
+            com.monkee.iservplan.model.Lesson("Montag", "05 11:30 12:15", "d3", "d3", "", "1.29", LessonStatus.ROOM_CHANGE),
+            // Period 6 ends 13:05, Mittagspause -> Period 8 starts 14:20 -> >20m gap -> notify 14:05, cancel 14:25
+            com.monkee.iservplan.model.Lesson("Montag", "06 12:20 13:05", "ph", "ph", "", "1.03", LessonStatus.NORMAL),
+            com.monkee.iservplan.model.Lesson("Montag", "08 14:20 15:05", "M3", "M3", "", "2.05", LessonStatus.NORMAL)
+        )
+
+        // At 07:00 Monday: must NOT remind before E1 (no prior school!), instead schedules 11:15 break before d3!
+        val earlyMon = java.time.LocalDateTime.of(2026, 11, 30, 7, 0)
+        val firstBreak = PlanParser.calculateNextBreakNotification(lessons, now = earlyMon, zoneId = zone)
+        assertEquals("11:15", firstBreak?.notifyTimeText)
+        assertEquals("d3", firstBreak?.nextCourse)
+        assertEquals("1.29", firstBreak?.nextRoom)
+        assertEquals(LessonStatus.ROOM_CHANGE, firstBreak?.nextStatus)
+        assertEquals("11:30", firstBreak?.nextStartTime)
+        val expectedCancel1 = java.time.LocalDateTime.of(2026, 11, 30, 11, 35)
+            .atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expectedCancel1, firstBreak?.cancelEpochMillis)
+
+        // At 12:30 Monday (in period 6): next break is Mittagspause before M3 (14:20) -> notifies 14:05, cancels 14:25
+        val noonMon = java.time.LocalDateTime.of(2026, 11, 30, 12, 30)
+        val lunchBreak = PlanParser.calculateNextBreakNotification(lessons, now = noonMon, zoneId = zone)
+        assertEquals("14:05", lunchBreak?.notifyTimeText)
+        assertEquals("M3", lunchBreak?.nextCourse)
+        assertEquals("2.05", lunchBreak?.nextRoom)
+        val expectedCancel2 = java.time.LocalDateTime.of(2026, 11, 30, 14, 25)
+            .atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expectedCancel2, lunchBreak?.cancelEpochMillis)
+    }
 }

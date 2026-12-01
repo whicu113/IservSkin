@@ -118,6 +118,10 @@ class PrefsManager(context: Context) {
         get() = prefs.getInt(KEY_ALARM_EVENING_MINUTE, DEFAULT_EVENING_MINUTE)
         set(value) = prefs.edit().putInt(KEY_ALARM_EVENING_MINUTE, value.coerceIn(0, 59)).apply()
 
+    var breakNotificationsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BREAK_NOTIFICATIONS, false)
+        set(value) = prefs.edit().putBoolean(KEY_BREAK_NOTIFICATIONS, value).apply()
+
     var cachedWeeklyLessonsJson: String
         get() = prefs.getString(KEY_CACHED_LESSONS, "[]") ?: "[]"
         set(value) = prefs.edit().putString(KEY_CACHED_LESSONS, value).apply()
@@ -155,6 +159,7 @@ class PrefsManager(context: Context) {
         private const val KEY_ALARM_EVENING_ENABLED = "alarm_evening_enabled"
         private const val KEY_ALARM_EVENING_HOUR = "alarm_evening_hour"
         private const val KEY_ALARM_EVENING_MINUTE = "alarm_evening_minute"
+        private const val KEY_BREAK_NOTIFICATIONS = "break_notifications_enabled"
         private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
 

@@ -120,13 +120,28 @@ fun MainScreen(
     var alarmLeadMinutes by remember { mutableIntStateOf(prefsManager.alarmLeadMinutes) }
     var eveningNoticeEnabled by remember { mutableStateOf(prefsManager.alarmEveningNoticeEnabled) }
     var eveningHour by remember { mutableIntStateOf(prefsManager.alarmEveningHour) }
+    var breakNotificationsEnabled by remember { mutableStateOf(prefsManager.breakNotificationsEnabled) }
+    var nextBreakPlan by remember {
+        mutableStateOf(SchoolAlarmScheduler.syncBreakReminder(context, prefsManager))
+    }
     var alarmSyncState by remember {
         mutableStateOf(SchoolAlarmScheduler.syncAlarm(context, prefsManager))
     }
+    var pendingNotificationTarget by remember { mutableStateOf<String?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val updateBreakConfig: (Boolean, List<Lesson>?) -> Unit = { enabled, lessonsOverride ->
+        breakNotificationsEnabled = enabled
+        prefsManager.breakNotificationsEnabled = enabled
+        nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
+            context = context,
+            prefsManager = prefsManager,
+            lessonsOverride = lessonsOverride ?: weeklyLessons.takeIf { it.isNotEmpty() }
+        )
+    }
 
     val updateAlarmConfig: (Boolean, Int, Boolean, Int, List<Lesson>?) -> Unit =
         { enabled, leadMins, eveningOn, evHour, lessonsOverride ->
@@ -154,26 +169,42 @@ fun MainScreen(
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        updateAlarmConfig(true, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
+        when (pendingNotificationTarget) {
+            "break" -> updateBreakConfig(true, null)
+            else -> updateAlarmConfig(true, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
+        }
+        pendingNotificationTarget = null
     }
 
     val exactAlarmLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
+        val currentLessons = weeklyLessons.takeIf { it.isNotEmpty() }
         alarmSyncState = SchoolAlarmScheduler.syncAlarm(
             context = context,
             prefsManager = prefsManager,
-            lessonsOverride = weeklyLessons.takeIf { it.isNotEmpty() }
+            lessonsOverride = currentLessons
+        )
+        nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
+            context = context,
+            prefsManager = prefsManager,
+            lessonsOverride = currentLessons
         )
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                val currentLessons = weeklyLessons.takeIf { it.isNotEmpty() }
                 alarmSyncState = SchoolAlarmScheduler.syncAlarm(
                     context = context,
                     prefsManager = prefsManager,
-                    lessonsOverride = weeklyLessons.takeIf { it.isNotEmpty() }
+                    lessonsOverride = currentLessons
+                )
+                nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
+                    context = context,
+                    prefsManager = prefsManager,
+                    lessonsOverride = currentLessons
                 )
             }
         }
@@ -555,6 +586,11 @@ fun MainScreen(
                                                 prefsManager = prefsManager,
                                                 lessonsOverride = parsed
                                             )
+                                            nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
+                                                context = context,
+                                                prefsManager = prefsManager,
+                                                lessonsOverride = parsed
+                                            )
                                         }
                                     }
                                 }
@@ -729,6 +765,8 @@ fun MainScreen(
                         eveningNoticeEnabled = eveningNoticeEnabled,
                         eveningHour = eveningHour,
                         alarmSyncState = alarmSyncState,
+                        breakNotificationsEnabled = breakNotificationsEnabled,
+                        nextBreakPlan = nextBreakPlan,
                         onAlarmToggle = { enable ->
                             if (enable) {
                                 val needsNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -737,6 +775,7 @@ fun MainScreen(
                                         Manifest.permission.POST_NOTIFICATIONS
                                     ) != PackageManager.PERMISSION_GRANTED
                                 if (needsNotif) {
+                                    pendingNotificationTarget = "alarm"
                                     notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
                                     updateAlarmConfig(true, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
@@ -748,6 +787,42 @@ fun MainScreen(
                                 }
                             } else {
                                 updateAlarmConfig(false, alarmLeadMinutes, eveningNoticeEnabled, eveningHour, null)
+                            }
+                        },
+                        onBreakToggle = { enable ->
+                            if (enable) {
+                                val needsNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.POST_NOTIFICATIONS
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                if (needsNotif) {
+                                    pendingNotificationTarget = "break"
+                                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    updateBreakConfig(true, null)
+                                }
+                            } else {
+                                updateBreakConfig(false, null)
+                            }
+                        },
+                        onTestBreakNotification = {
+                            if (!breakNotificationsEnabled) {
+                                updateBreakConfig(true, null)
+                            }
+                            val sample = nextBreakPlan
+                            SchoolAlarmScheduler.postBreakNotification(
+                                context = context,
+                                prefsManager = prefsManager,
+                                nextStart = sample?.nextStartTime ?: "09:45",
+                                nextCourse = sample?.nextCourse ?: (courses.firstOrNull() ?: "E1"),
+                                nextRoom = sample?.nextRoom ?: "2.11",
+                                statusName = (sample?.nextStatus ?: LessonStatus.NORMAL).name,
+                                cancelAtMillis = System.currentTimeMillis() + 30_000L
+                            )
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar("Test-Pausen-Info gesendet")
                             }
                         },
                         onAlarmLeadChange = { newLead ->
@@ -874,7 +949,11 @@ private fun NativeWeeklyPlanView(
     eveningNoticeEnabled: Boolean,
     eveningHour: Int,
     alarmSyncState: SchoolAlarmScheduler.AlarmSyncState,
+    breakNotificationsEnabled: Boolean,
+    nextBreakPlan: PlanParser.BreakReminderPlan?,
     onAlarmToggle: (Boolean) -> Unit,
+    onBreakToggle: (Boolean) -> Unit,
+    onTestBreakNotification: () -> Unit,
     onAlarmLeadChange: (Int) -> Unit,
     onEveningNoticeChange: (Boolean, Int) -> Unit,
     onTestRingAlarm: () -> Unit,
@@ -1164,6 +1243,14 @@ private fun NativeWeeklyPlanView(
                                 onSendStatusNotificationNow = onSendStatusNotificationNow,
                                 onRequestPermission = onRequestExactAlarmPermission,
                                 onOpenSystemClock = onOpenSystemClock
+                            )
+                        }
+                        item(key = "break_reminder_card") {
+                            BreakReminderControlCard(
+                                enabled = breakNotificationsEnabled,
+                                nextPlan = nextBreakPlan,
+                                onToggle = onBreakToggle,
+                                onTestNotification = onTestBreakNotification
                             )
                         }
                         items(dayLessons) { lesson ->
@@ -1560,6 +1647,113 @@ private fun SchoolAlarmControlCard(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreakReminderControlCard(
+    enabled: Boolean,
+    nextPlan: PlanParser.BreakReminderPlan?,
+    onToggle: (Boolean) -> Unit,
+    onTestNotification: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(AppRadius.md),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = AppSizes.borderThin,
+            color = if (enabled) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        )
+    ) {
+        Column(modifier = Modifier.padding(AppSpacing.md)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(AppRadius.sm),
+                    color = if (enabled) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (enabled) {
+                                Icons.Rounded.NotificationsActive
+                            } else {
+                                Icons.Rounded.NotificationsNone
+                            },
+                            contentDescription = null,
+                            tint = if (enabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(AppSizes.iconMedium)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(AppSpacing.md))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pausen-Erinnerung",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    val subtitle = when {
+                        enabled && nextPlan != null -> {
+                            val roomText = if (nextPlan.nextRoom.isNotBlank()) " · Raum ${nextPlan.nextRoom}" else ""
+                            "Nächste Pause (${nextPlan.dayName} ${nextPlan.notifyTimeText}): ${nextPlan.nextCourse}$roomText"
+                        }
+                        enabled -> "Aktiv – informiert in Pausen über Fach & Raum (löscht nach 5m)"
+                        else -> "Zeigt in Pausen Fach & Raum (nur nach vorheriger Stunde)"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle
+                )
+            }
+
+            if (enabled) {
+                Spacer(modifier = Modifier.height(AppSpacing.xs))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Löscht sich 5 Min. nach Beginn von selbst",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = onTestNotification,
+                        contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 0.dp),
+                        modifier = Modifier.height(AppSizes.compactButtonHeight)
+                    ) {
+                        Text("Testen", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

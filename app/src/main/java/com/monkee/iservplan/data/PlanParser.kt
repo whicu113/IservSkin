@@ -11,6 +11,7 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 /**
  * Parses extracted filter & weekly plan JSON messages coming from JavaScript.
@@ -49,6 +50,19 @@ object PlanParser {
         val firstCourse: String,
         val room: String,
         val isDelayedByCancellation: Boolean
+    )
+
+    data class BreakReminderPlan(
+        val notifyDateTime: LocalDateTime,
+        val notifyEpochMillis: Long,
+        val cancelEpochMillis: Long,
+        val notifyTimeText: String,
+        val dayName: String,
+        val nextStartTime: String,
+        val nextCourse: String,
+        val nextRoom: String,
+        val nextStatus: LessonStatus,
+        val previousCourse: String
     )
 
     private val AMGS_PERIOD_TIMES: Map<Int, Pair<String, String>> = mapOf(
@@ -306,6 +320,117 @@ object PlanParser {
             targetDt = targetDt.plusDays(1)
         }
         return targetDt.atZone(zoneId).toInstant().toEpochMilli()
+    }
+
+    /**
+     * Finds the next upcoming school break notification.
+     * Fires only when the student already had an active lesson earlier that same day,
+     * either at break start (for breaks <= 20 min) or 15 min before next lesson (for long breaks/Freistunden),
+     * and sets auto-cancel to 5 minutes after the upcoming lesson begins.
+     */
+    fun calculateNextBreakNotification(
+        lessons: List<Lesson>,
+        now: LocalDateTime = LocalDateTime.now(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): BreakReminderPlan? {
+        if (lessons.isEmpty()) return null
+        val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
+        val shortDateFmt = DateTimeFormatter.ofPattern("dd.MM")
+
+        for (offset in 0..7) {
+            val date = now.toLocalDate().plusDays(offset.toLong())
+            if (date.dayOfWeek == DayOfWeek.SUNDAY) continue
+
+            val germanDay = when (date.dayOfWeek) {
+                DayOfWeek.MONDAY -> "Montag"
+                DayOfWeek.TUESDAY -> "Dienstag"
+                DayOfWeek.WEDNESDAY -> "Mittwoch"
+                DayOfWeek.THURSDAY -> "Donnerstag"
+                DayOfWeek.FRIDAY -> "Freitag"
+                DayOfWeek.SATURDAY -> "Samstag"
+                DayOfWeek.SUNDAY -> continue
+            }
+
+            if (date.dayOfWeek == DayOfWeek.SATURDAY &&
+                lessons.none { it.day.startsWith("Samstag", ignoreCase = true) }
+            ) {
+                continue
+            }
+
+            val shortDate = date.format(shortDateFmt)
+            val activeDayLessons = lessons
+                .filter { lesson ->
+                    val d = lesson.day.trim()
+                    lesson.status != LessonStatus.CANCELLED && (
+                        d.equals(germanDay, ignoreCase = true) ||
+                            d.startsWith(germanDay, ignoreCase = true) ||
+                            d.contains(shortDate)
+                        )
+                }
+                .map { it to resolvePeriodTime(it.period) }
+                .filter { it.second.startTime.isNotBlank() }
+                .sortedBy { it.second.sortMinutes }
+                .distinctBy { "${it.first.course}|${it.second.startTime}" }
+
+            if (activeDayLessons.size < 2) continue
+
+            for (i in 1 until activeDayLessons.size) {
+                val (prevLesson, prevTime) = activeDayLessons[i - 1]
+                val (nextLesson, nextTime) = activeDayLessons[i]
+
+                val prevStartLocal = try {
+                    LocalTime.parse(prevTime.startTime, timeFmt)
+                } catch (_: Exception) {
+                    continue
+                }
+                val prevEndLocal = if (prevTime.endTime.isNotBlank()) {
+                    try {
+                        LocalTime.parse(prevTime.endTime, timeFmt)
+                    } catch (_: Exception) {
+                        prevStartLocal.plusMinutes(45)
+                    }
+                } else {
+                    prevStartLocal.plusMinutes(45)
+                }
+                val nextStartLocal = try {
+                    LocalTime.parse(nextTime.startTime, timeFmt)
+                } catch (_: Exception) {
+                    continue
+                }
+
+                val prevEndDt = LocalDateTime.of(date, prevEndLocal)
+                val nextStartDt = LocalDateTime.of(date, nextStartLocal)
+                val gapMinutes = ChronoUnit.MINUTES.between(prevEndDt, nextStartDt)
+                if (gapMinutes <= 0) continue
+
+                val notifyDt = if (gapMinutes <= 20) {
+                    prevEndDt
+                } else {
+                    nextStartDt.minusMinutes(15)
+                }
+                if (!notifyDt.isAfter(now)) continue
+
+                val cancelDt = nextStartDt.plusMinutes(5)
+                val cleanedRoom = nextLesson.room
+                    .replace("(???)", "")
+                    .replace("???", "")
+                    .trim()
+
+                return BreakReminderPlan(
+                    notifyDateTime = notifyDt,
+                    notifyEpochMillis = notifyDt.atZone(zoneId).toInstant().toEpochMilli(),
+                    cancelEpochMillis = cancelDt.atZone(zoneId).toInstant().toEpochMilli(),
+                    notifyTimeText = notifyDt.toLocalTime().format(timeFmt),
+                    dayName = germanDay,
+                    nextStartTime = nextTime.startTime,
+                    nextCourse = nextLesson.course.ifBlank { "Unterricht" },
+                    nextRoom = cleanedRoom,
+                    nextStatus = nextLesson.status,
+                    previousCourse = prevLesson.course.ifBlank { "Unterricht" }
+                )
+            }
+        }
+        return null
     }
 
     private val CORE_WEEKDAYS = listOf("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag")

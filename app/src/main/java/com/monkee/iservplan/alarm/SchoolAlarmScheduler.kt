@@ -20,13 +20,15 @@ import com.monkee.iservplan.R
 import com.monkee.iservplan.data.PlanParser
 import com.monkee.iservplan.data.PrefsManager
 import com.monkee.iservplan.model.Lesson
+import com.monkee.iservplan.model.LessonStatus
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * Schedules, updates, verifies, and cancels the dynamic IServPlan school alarm and its evening confirmation check.
+ * Schedules, updates, verifies, and cancels the dynamic IServPlan school alarm, evening confirmation check,
+ * and automatic break notifications.
  */
 object SchoolAlarmScheduler {
 
@@ -35,17 +37,25 @@ object SchoolAlarmScheduler {
     private const val REQUEST_CODE_SHOW = 4102
     private const val REQUEST_CODE_EVENING_CHECK = 4103
     private const val REQUEST_CODE_TEST_ALARM = 4104
+    private const val REQUEST_CODE_BREAK_NOTIFY = 4105
+    private const val REQUEST_CODE_BREAK_EXPIRE = 4106
 
     private const val STATUS_CHANNEL_ID = "iservplan_alarm_status_channel"
     private const val STATUS_NOTIFICATION_ID = 4110
+    private const val BREAK_CHANNEL_ID = "iservplan_break_reminder_channel"
+    private const val BREAK_NOTIFICATION_ID = 4120
 
     const val ACTION_ALARM_TRIGGER = "com.monkee.iservplan.alarm.TRIGGER"
     const val ACTION_EVENING_CHECK = "com.monkee.iservplan.alarm.EVENING_CHECK"
+    const val ACTION_BREAK_NOTIFY = "com.monkee.iservplan.alarm.BREAK_NOTIFY"
+    const val ACTION_BREAK_EXPIRE = "com.monkee.iservplan.alarm.BREAK_EXPIRE"
     const val EXTRA_SCHOOL_START = "extra_school_start"
     const val EXTRA_COURSE = "extra_course"
     const val EXTRA_ROOM = "extra_room"
     const val EXTRA_DAY_NAME = "extra_day_name"
     const val EXTRA_WAKE_TIME = "extra_wake_time"
+    const val EXTRA_CANCEL_AT_MILLIS = "extra_cancel_at_millis"
+    const val EXTRA_STATUS_NAME = "extra_status_name"
 
     sealed interface AlarmSyncState {
         data object Disabled : AlarmSyncState
@@ -446,6 +456,207 @@ object SchoolAlarmScheduler {
         return PendingIntent.getBroadcast(context, requestCode, intent, flags)
     }
 
+    private fun scheduleExactOrIdle(context: Context, triggerAtMillis: Long, pendingIntent: PendingIntent) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        if (canScheduleExactAlarms(context)) {
+            alarmManager.setExactAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        } else {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        }
+    }
+
+    /**
+     * Schedules the next in-school break notification when enabled and returns the planned reminder (if any).
+     */
+    fun syncBreakReminder(
+        context: Context,
+        prefsManager: PrefsManager,
+        lessonsOverride: List<Lesson>? = null,
+        now: LocalDateTime = LocalDateTime.now()
+    ): PlanParser.BreakReminderPlan? {
+        if (!prefsManager.breakNotificationsEnabled) {
+            cancelBreakReminder(context)
+            return null
+        }
+
+        val lessons = lessonsOverride ?: prefsManager.getCachedWeeklyLessons()
+        val plan = PlanParser.calculateNextBreakNotification(lessons = lessons, now = now)
+        if (plan == null) {
+            cancelBreakReminder(context)
+            return null
+        }
+
+        val pending = buildBreakNotifyPendingIntent(
+            context = context,
+            nextStart = plan.nextStartTime,
+            nextCourse = plan.nextCourse,
+            nextRoom = plan.nextRoom,
+            statusName = plan.nextStatus.name,
+            cancelAtMillis = plan.cancelEpochMillis,
+            flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return plan
+
+        scheduleExactOrIdle(context, plan.notifyEpochMillis, pending)
+        Log.i(
+            TAG,
+            "Scheduled break reminder for ${plan.dayName} ${plan.notifyTimeText} -> " +
+                "${plan.nextCourse} (${plan.nextRoom}) starting ${plan.nextStartTime}"
+        )
+        return plan
+    }
+
+    fun cancelBreakReminder(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        buildBreakNotifyPendingIntent(
+            context = context,
+            nextStart = "",
+            nextCourse = "",
+            nextRoom = "",
+            statusName = LessonStatus.NORMAL.name,
+            cancelAtMillis = 0L,
+            flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.let {
+            alarmManager.cancel(it)
+            it.cancel()
+        }
+        buildBreakExpirePendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.let {
+            alarmManager.cancel(it)
+            it.cancel()
+        }
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(BREAK_NOTIFICATION_ID)
+    }
+
+    /**
+     * Posts the break notification showing upcoming subject & room and schedules its auto-removal 5 minutes
+     * after lesson start so the notification shade never gets cluttered.
+     */
+    fun postBreakNotification(
+        context: Context,
+        prefsManager: PrefsManager,
+        nextStart: String,
+        nextCourse: String,
+        nextRoom: String,
+        statusName: String,
+        cancelAtMillis: Long
+    ) {
+        if (!prefsManager.breakNotificationsEnabled) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val effectiveCancelAt = if (cancelAtMillis > nowMs) cancelAtMillis else nowMs + 5 * 60_000L
+        val timeoutMs = (effectiveCancelAt - nowMs).coerceAtLeast(15_000L)
+
+        ensureChannel(
+            context = context,
+            channelId = BREAK_CHANNEL_ID,
+            name = "Pausen-Erinnerung",
+            description = "Zeigt in den Pausen dein nächstes Fach und den Raum an (wird 5 Min. nach Beginn automatisch entfernt)",
+            importance = NotificationManager.IMPORTANCE_HIGH
+        )
+
+        val status = try {
+            LessonStatus.valueOf(statusName)
+        } catch (_: Exception) {
+            LessonStatus.NORMAL
+        }
+        val statusPrefix = when (status) {
+            LessonStatus.SUBSTITUTION -> "Vertretung: "
+            LessonStatus.ROOM_CHANGE -> "Raumänderung: "
+            LessonStatus.EVA -> "EVA: "
+            LessonStatus.SHIFTED -> "Verlegt: "
+            else -> "Gleich: "
+        }
+        val roomPart = if (nextRoom.isNotBlank()) " · Raum $nextRoom" else ""
+
+        val openAppPending = PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_SHOW,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, BREAK_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("$statusPrefix$nextCourse$roomPart")
+            .setContentText("Beginn um $nextStart Uhr · verschwindet nach 5 Min. automatisch")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setTimeoutAfter(timeoutMs)
+            .setContentIntent(openAppPending)
+            .build()
+
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(BREAK_NOTIFICATION_ID, notification)
+
+        // Backup explicit cancel + arm the following break of the day right after expiration
+        val expireIntent = buildBreakExpirePendingIntent(
+            context = context,
+            flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (expireIntent != null) {
+            scheduleExactOrIdle(context, effectiveCancelAt, expireIntent)
+        }
+    }
+
+    fun handleBreakExpired(context: Context, prefsManager: PrefsManager) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(BREAK_NOTIFICATION_ID)
+        syncBreakReminder(
+            context = context,
+            prefsManager = prefsManager,
+            now = LocalDateTime.now().plusSeconds(1)
+        )
+    }
+
+    private fun buildBreakNotifyPendingIntent(
+        context: Context,
+        nextStart: String,
+        nextCourse: String,
+        nextRoom: String,
+        statusName: String,
+        cancelAtMillis: Long,
+        flags: Int
+    ): PendingIntent? {
+        val intent = Intent(context, SchoolAlarmReceiver::class.java).apply {
+            action = ACTION_BREAK_NOTIFY
+            putExtra(EXTRA_SCHOOL_START, nextStart)
+            putExtra(EXTRA_COURSE, nextCourse)
+            putExtra(EXTRA_ROOM, nextRoom)
+            putExtra(EXTRA_STATUS_NAME, statusName)
+            putExtra(EXTRA_CANCEL_AT_MILLIS, cancelAtMillis)
+        }
+        return PendingIntent.getBroadcast(context, REQUEST_CODE_BREAK_NOTIFY, intent, flags)
+    }
+
+    private fun buildBreakExpirePendingIntent(context: Context, flags: Int): PendingIntent? {
+        val intent = Intent(context, SchoolAlarmReceiver::class.java).apply {
+            action = ACTION_BREAK_EXPIRE
+        }
+        return PendingIntent.getBroadcast(context, REQUEST_CODE_BREAK_EXPIRE, intent, flags)
+    }
+
     private fun buildEveningCheckPendingIntent(context: Context, flags: Int): PendingIntent? {
         val intent = Intent(context, SchoolAlarmReceiver::class.java).apply {
             action = ACTION_EVENING_CHECK
@@ -454,14 +665,26 @@ object SchoolAlarmScheduler {
     }
 
     private fun ensureStatusChannel(context: Context) {
+        ensureChannel(
+            context = context,
+            channelId = STATUS_CHANNEL_ID,
+            name = "Abend-Bestätigung (Schul-Wecker)",
+            description = "Abendliche Bestätigung (z. B. 22:00 Uhr), ob der Wecker aktiv ist und wann die Schule beginnt",
+            importance = NotificationManager.IMPORTANCE_HIGH
+        )
+    }
+
+    private fun ensureChannel(
+        context: Context,
+        channelId: String,
+        name: String,
+        description: String,
+        importance: Int
+    ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (manager.getNotificationChannel(STATUS_CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            STATUS_CHANNEL_ID,
-            "Abend-Bestätigung (Schul-Wecker)",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Abendliche Bestätigung (z. B. 22:00 Uhr), ob der Wecker aktiv ist und wann die Schule beginnt"
+        if (manager.getNotificationChannel(channelId) != null) return
+        val channel = NotificationChannel(channelId, name, importance).apply {
+            this.description = description
         }
         manager.createNotificationChannel(channel)
     }
