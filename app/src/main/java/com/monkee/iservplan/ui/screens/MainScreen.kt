@@ -118,6 +118,9 @@ fun MainScreen(
     var autoNavPending by remember { mutableStateOf(false) }
 
     var redditMemesEnabled by remember { mutableStateOf(prefsManager.redditMemesEnabled) }
+    var redditWordFilterEnabled by remember { mutableStateOf(prefsManager.redditWordFilterEnabled) }
+    var originalIservMode by remember { mutableStateOf(prefsManager.originalIservMode) }
+    val currentOriginalIservMode by rememberUpdatedState(originalIservMode)
     var memeSubreddits by remember { mutableStateOf(prefsManager.memeSubreddits) }
     var wednesdayAbConfig by remember { mutableStateOf(prefsManager.wednesdayAbConfig) }
     var holidays by remember { mutableStateOf(prefsManager.holidays) }
@@ -127,7 +130,8 @@ fun MainScreen(
     val feedState = remember {
         DoomscrollFeedState(
             initialRedditMemesEnabled = redditMemesEnabled,
-            initialSubreddits = memeSubreddits
+            initialSubreddits = memeSubreddits,
+            initialWordFilterEnabled = redditWordFilterEnabled
         )
     }
     val feedListState = rememberLazyListState()
@@ -242,7 +246,7 @@ fun MainScreen(
     }
 
     val triggerFilter: (Boolean) -> Unit = { showToast ->
-        if (courses.isNotEmpty()) {
+        if (!currentOriginalIservMode && courses.isNotEmpty()) {
             val script = JsInjector.buildFilterScript(
                 courses = courses,
                 darkMode = darkMode,
@@ -269,9 +273,13 @@ fun MainScreen(
     }
 
     val isAuthPage = currentUrl.contains("/login") || currentUrl.contains("/auth/auth")
-    val showingNativePlan = viewMode == VIEW_MODE_NATIVE && !isAuthPage
+    val showingNativePlan = !originalIservMode && viewMode == VIEW_MODE_NATIVE && !isAuthPage
 
-    BackHandler(enabled = viewMode == VIEW_MODE_WEB || viewMode == VIEW_MODE_FEED) {
+    BackHandler(enabled = originalIservMode && canGoBack) {
+        webView?.goBack()
+    }
+
+    BackHandler(enabled = !originalIservMode && (viewMode == VIEW_MODE_WEB || viewMode == VIEW_MODE_FEED)) {
         if (viewMode == VIEW_MODE_WEB && canGoBack) {
             webView?.goBack()
         } else {
@@ -283,7 +291,8 @@ fun MainScreen(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            TopAppBar(
+            if (!originalIservMode) {
+                TopAppBar(
                 title = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
@@ -399,15 +408,17 @@ fun MainScreen(
                     containerColor = MaterialTheme.colorScheme.surface
                 )
             )
+            }
         }
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .let { if (originalIservMode) it.statusBarsPadding().navigationBarsPadding() else it }
         ) {
             // ── Active Courses Strip ──
-            if (viewMode != VIEW_MODE_FEED) {
+            if (!originalIservMode && viewMode != VIEW_MODE_FEED) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier.fillMaxWidth()
@@ -486,7 +497,7 @@ fun MainScreen(
             }
 
             // ── Mode Switch Bar (shown once off login screen) ──
-            if (!isAuthPage) {
+            if (!originalIservMode && !isAuthPage) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier.fillMaxWidth()
@@ -708,7 +719,7 @@ fun MainScreen(
                                     Log.i(TAG, "onPageFinished: $url")
 
                                     val isAuth = url.contains("/login") || url.contains("/auth/auth")
-                                    if (!isAuth) {
+                                    if (!isAuth && !currentOriginalIservMode) {
                                         if (autoNav && !hasAutoNavigated &&
                                             !url.contains("/timetable") && !url.contains("/plan")
                                         ) {
@@ -780,7 +791,7 @@ fun MainScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (viewMode == VIEW_MODE_FEED && !isAuthPage) {
+                if (!originalIservMode && viewMode == VIEW_MODE_FEED && !isAuthPage) {
                     DoomscrollFeed(
                         state = feedState,
                         listState = feedListState,
@@ -860,6 +871,28 @@ fun MainScreen(
                         }
                     )
                 }
+
+                if (originalIservMode) {
+                    ExtendedFloatingActionButton(
+                        onClick = {
+                            originalIservMode = false
+                            prefsManager.originalIservMode = false
+                            webView?.reload()
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Palette,
+                                contentDescription = null
+                            )
+                        },
+                        text = { Text("Mein Design") },
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(AppSpacing.lg)
+                    )
+                }
             }
         }
     }
@@ -900,15 +933,22 @@ fun MainScreen(
             }
         }
 
-        LaunchedEffect(redditMemesEnabled, memeSubreddits) {
-            feedState.updateFeedConfig(scope, redditMemesEnabled, memeSubreddits)
+        LaunchedEffect(redditMemesEnabled, memeSubreddits, redditWordFilterEnabled) {
+            feedState.updateFeedConfig(
+                scope = scope,
+                enableRedditMemes = redditMemesEnabled,
+                subreddits = memeSubreddits,
+                enableWordFilter = redditWordFilterEnabled
+            )
         }
 
         SettingsSheet(
             darkMode = darkMode,
             hideNav = hideNav,
             autoNav = autoNav,
+            originalIservMode = originalIservMode,
             redditMemesEnabled = redditMemesEnabled,
+            redditWordFilterEnabled = redditWordFilterEnabled,
             memeSubreddits = memeSubreddits,
             courses = courses,
             wednesdayAbConfig = wednesdayAbConfig,
@@ -940,9 +980,23 @@ fun MainScreen(
                 autoNav = it
                 prefsManager.autoNavigateToPlan = it
             },
+            onOriginalIservModeChange = { enabled ->
+                originalIservMode = enabled
+                prefsManager.originalIservMode = enabled
+                if (enabled) {
+                    showSettingsSheet = false
+                    webView?.reload()
+                } else {
+                    webView?.reload()
+                }
+            },
             onRedditMemesToggle = { enabled ->
                 redditMemesEnabled = enabled
                 prefsManager.redditMemesEnabled = enabled
+            },
+            onRedditWordFilterToggle = { enabled ->
+                redditWordFilterEnabled = enabled
+                prefsManager.redditWordFilterEnabled = enabled
             },
             onAddSubreddit = { raw ->
                 val added = prefsManager.addMemeSubreddit(raw)
@@ -1701,7 +1755,9 @@ private fun SettingsSheet(
     darkMode: Boolean,
     hideNav: Boolean,
     autoNav: Boolean,
+    originalIservMode: Boolean,
     redditMemesEnabled: Boolean,
+    redditWordFilterEnabled: Boolean,
     memeSubreddits: List<String>,
     courses: List<String>,
     wednesdayAbConfig: WednesdayAbConfig,
@@ -1722,7 +1778,9 @@ private fun SettingsSheet(
     onDarkModeChange: (Boolean) -> Unit,
     onHideNavChange: (Boolean) -> Unit,
     onAutoNavChange: (Boolean) -> Unit,
+    onOriginalIservModeChange: (Boolean) -> Unit,
     onRedditMemesToggle: (Boolean) -> Unit,
+    onRedditWordFilterToggle: (Boolean) -> Unit,
     onAddSubreddit: (String) -> Boolean,
     onRemoveSubreddit: (String) -> Unit,
     onWednesdayAbConfigChange: (WednesdayAbConfig) -> Unit,
@@ -2560,6 +2618,23 @@ private fun SettingsSheet(
                     Spacer(modifier = Modifier.height(AppSpacing.lg))
 
                     Text(
+                        text = "ISERV-ANSICHT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    AppSettingsToggleRow(
+                        icon = Icons.Rounded.Language,
+                        title = "Original IServ (ohne Skin)",
+                        subtitle = "Blendet das Redesign aus und zeigt normales IServ (alle Daten bleiben erhalten)",
+                        checked = originalIservMode,
+                        onCheckedChange = onOriginalIservModeChange
+                    )
+
+                    Spacer(modifier = Modifier.height(AppSpacing.md))
+
+                    Text(
                         text = "FEED & REDDIT MEMES",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2572,6 +2647,14 @@ private fun SettingsSheet(
                         subtitle = "Mischt Bilder aus deinen Subreddits in den Wikipedia-Feed",
                         checked = redditMemesEnabled,
                         onCheckedChange = onRedditMemesToggle
+                    )
+
+                    AppSettingsToggleRow(
+                        icon = Icons.Rounded.FilterAlt,
+                        title = "Wortfilter für Meme-Titel",
+                        subtitle = "Filtert Kraftausdrücke im Titel (NSFW bleibt immer blockiert)",
+                        checked = redditWordFilterEnabled,
+                        onCheckedChange = onRedditWordFilterToggle
                     )
 
                     Spacer(modifier = Modifier.height(AppSpacing.xs))

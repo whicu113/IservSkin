@@ -97,6 +97,14 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_REDDIT_MEMES_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_REDDIT_MEMES_ENABLED, value).apply()
 
+    var redditWordFilterEnabled: Boolean
+        get() = prefs.getBoolean(KEY_REDDIT_WORD_FILTER_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_REDDIT_WORD_FILTER_ENABLED, value).apply()
+
+    var originalIservMode: Boolean
+        get() = prefs.getBoolean(KEY_ORIGINAL_ISERV_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ORIGINAL_ISERV_MODE, value).apply()
+
     var memeSubreddits: List<String>
         get() {
             val raw = prefs.getString(KEY_MEME_SUBREDDITS, null) ?: return DEFAULT_MEME_SUBREDDITS
@@ -232,6 +240,8 @@ class PrefsManager(context: Context) {
         private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
         private const val KEY_REDDIT_MEMES_ENABLED = "reddit_memes_enabled"
+        private const val KEY_REDDIT_WORD_FILTER_ENABLED = "reddit_word_filter_enabled"
+        private const val KEY_ORIGINAL_ISERV_MODE = "original_iserv_mode"
         private const val KEY_MEME_SUBREDDITS = "meme_subreddits"
         private const val KEY_WED_AB_ENABLED = "wednesday_ab_enabled"
         private const val KEY_WED_AB_WEEK_A = "wednesday_ab_week_a"

@@ -212,13 +212,14 @@ private fun isStaticImageUrl(url: String): Boolean {
     return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
 }
 
-private fun isAllowedTitle(title: String): Boolean {
+private fun isAllowedTitle(title: String, wordFilterEnabled: Boolean): Boolean {
     if (title.isEmpty()) return false
+    if (!wordFilterEnabled) return true
     val lowerTitle = title.lowercase()
     return BLOCKED_WORDS.none { lowerTitle.contains(it) }
 }
 
-private fun parseMeme(post: JSONObject, subreddit: String): FeedItem? {
+private fun parseMeme(post: JSONObject, subreddit: String, wordFilterEnabled: Boolean): FeedItem? {
     if (post.optBoolean("over_18") || post.optBoolean("spoiler") ||
         post.optBoolean("stickied") || post.optBoolean("quarantine")
     ) return null
@@ -228,7 +229,7 @@ private fun parseMeme(post: JSONObject, subreddit: String): FeedItem? {
 
     val id = post.optString("id").toLongOrNull(36) ?: return null
     val title = post.optString("title").trim()
-    if (!isAllowedTitle(title)) return null
+    if (!isAllowedTitle(title, wordFilterEnabled)) return null
 
     val permalink = ensureHttpsUrl("https://www.reddit.com" + post.optString("permalink")) ?: return null
 
@@ -256,7 +257,7 @@ private fun parseMeme(post: JSONObject, subreddit: String): FeedItem? {
     )
 }
 
-private fun parseMemeApiItem(post: JSONObject, fallbackSubreddit: String): FeedItem? {
+private fun parseMemeApiItem(post: JSONObject, fallbackSubreddit: String, wordFilterEnabled: Boolean): FeedItem? {
     if (post.optBoolean("nsfw") || post.optBoolean("spoiler")) return null
 
     val url = ensureHttpsUrl(post.optString("url")) ?: return null
@@ -267,7 +268,7 @@ private fun parseMemeApiItem(post: JSONObject, fallbackSubreddit: String): FeedI
     val id = rawId.toLongOrNull(36) ?: return null
 
     val title = post.optString("title").trim()
-    if (!isAllowedTitle(title)) return null
+    if (!isAllowedTitle(title, wordFilterEnabled)) return null
 
     var imageUrl = url
     val previews = post.optJSONArray("preview")
@@ -287,7 +288,10 @@ private fun parseMemeApiItem(post: JSONObject, fallbackSubreddit: String): FeedI
     )
 }
 
-private suspend fun fetchMemeApiFallback(subreddit: String): MemePage? = withContext(Dispatchers.IO) {
+private suspend fun fetchMemeApiFallback(
+    subreddit: String,
+    wordFilterEnabled: Boolean
+): MemePage? = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
     try {
         val endpoint = "https://meme-api.com/gimme/$subreddit/15"
@@ -308,7 +312,7 @@ private suspend fun fetchMemeApiFallback(subreddit: String): MemePage? = withCon
         val items = ArrayList<FeedItem>(memes.length())
         for (i in 0 until memes.length()) {
             val post = memes.optJSONObject(i) ?: continue
-            parseMemeApiItem(post, subreddit)?.let { items.add(it) }
+            parseMemeApiItem(post, subreddit, wordFilterEnabled)?.let { items.add(it) }
         }
         Log.d("DoomscrollFeed", "meme-api r/$subreddit loaded ${items.size} memes")
         // meme-api returns random/hot samples without cursor, so keep after = null without exhausting
@@ -323,8 +327,12 @@ private suspend fun fetchMemeApiFallback(subreddit: String): MemePage? = withCon
     }
 }
 
-private suspend fun fetchMemePage(subreddit: String, after: String?): MemePage? = withContext(Dispatchers.IO) {
-    if (after == "meme-api") return@withContext fetchMemeApiFallback(subreddit)
+private suspend fun fetchMemePage(
+    subreddit: String,
+    after: String?,
+    wordFilterEnabled: Boolean
+): MemePage? = withContext(Dispatchers.IO) {
+    if (after == "meme-api") return@withContext fetchMemeApiFallback(subreddit, wordFilterEnabled)
     var conn: HttpURLConnection? = null
     try {
         val afterParam = if (after != null) "&after=$after" else ""
@@ -339,7 +347,7 @@ private suspend fun fetchMemePage(subreddit: String, after: String?): MemePage? 
         val code = conn.responseCode
         if (code != HttpURLConnection.HTTP_OK) {
             Log.w("DoomscrollFeed", "Reddit r/$subreddit HTTP $code, trying fallback")
-            return@withContext fetchMemeApiFallback(subreddit)
+            return@withContext fetchMemeApiFallback(subreddit, wordFilterEnabled)
         }
 
         val data = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
@@ -348,7 +356,7 @@ private suspend fun fetchMemePage(subreddit: String, after: String?): MemePage? 
         val items = ArrayList<FeedItem>(children.length())
         for (i in 0 until children.length()) {
             val post = children.getJSONObject(i).optJSONObject("data") ?: continue
-            parseMeme(post, subreddit)?.let { items.add(it) }
+            parseMeme(post, subreddit, wordFilterEnabled)?.let { items.add(it) }
         }
         Log.d("DoomscrollFeed", "Reddit r/$subreddit loaded ${items.size} memes from ${children.length()} posts")
         val nextAfter = if (data.isNull("after")) null else data.optString("after").takeIf { it.isNotBlank() }
@@ -357,7 +365,7 @@ private suspend fun fetchMemePage(subreddit: String, after: String?): MemePage? 
         throw e
     } catch (e: Exception) {
         Log.w("DoomscrollFeed", "Reddit r/$subreddit failed: ${e.message}, trying fallback")
-        fetchMemeApiFallback(subreddit)
+        fetchMemeApiFallback(subreddit, wordFilterEnabled)
     } finally {
         conn?.disconnect()
     }
@@ -376,7 +384,8 @@ private fun interleave(wiki: List<FeedItem>, memes: List<FeedItem>): List<FeedIt
 
 internal class DoomscrollFeedState(
     initialRedditMemesEnabled: Boolean = false,
-    initialSubreddits: List<String> = emptyList()
+    initialSubreddits: List<String> = emptyList(),
+    initialWordFilterEnabled: Boolean = true
 ) {
     val items = mutableStateListOf<FeedItem>()
     var loading by mutableStateOf(false)
@@ -388,6 +397,7 @@ internal class DoomscrollFeedState(
     private val seen = HashSet<Long>()
     private var redditMemesEnabled = initialRedditMemesEnabled
     private var configuredSubreddits = initialSubreddits
+    private var wordFilterEnabled = initialWordFilterEnabled
     private var memeSources: List<MemeSource> =
         if (initialRedditMemesEnabled) initialSubreddits.map { MemeSource(it) } else emptyList()
     private var fetchJob: Job? = null
@@ -395,11 +405,16 @@ internal class DoomscrollFeedState(
     fun updateFeedConfig(
         scope: CoroutineScope,
         enableRedditMemes: Boolean,
-        subreddits: List<String>
+        subreddits: List<String>,
+        enableWordFilter: Boolean = true
     ) {
-        if (enableRedditMemes == redditMemesEnabled && subreddits == configuredSubreddits) return
+        if (enableRedditMemes == redditMemesEnabled &&
+            subreddits == configuredSubreddits &&
+            enableWordFilter == wordFilterEnabled
+        ) return
         redditMemesEnabled = enableRedditMemes
         configuredSubreddits = subreddits
+        wordFilterEnabled = enableWordFilter
         memeSources = if (enableRedditMemes) subreddits.map { MemeSource(it) } else emptyList()
         if (items.isNotEmpty() || failed) {
             refresh(scope)
@@ -428,7 +443,9 @@ internal class DoomscrollFeedState(
                 val toFetch = activeSources.filter { it.queue.size < MEMES_PER_BATCH && !it.exhausted }
                 val (wikiResult, memePages) = coroutineScope {
                     val w = async { fetchArticleBatch() }
-                    val m = toFetch.map { src -> async { src to fetchMemePage(src.subreddit, src.after) } }
+                    val m = toFetch.map { src ->
+                        async { src to fetchMemePage(src.subreddit, src.after, wordFilterEnabled) }
+                    }
                     w.await() to m.awaitAll()
                 }
                 for ((src, page) in memePages) {
