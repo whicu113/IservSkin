@@ -79,11 +79,14 @@ app/src/main/
   - Fires **only** when at least one active (`!= CANCELLED`) lesson occurred earlier that same day (`i >= 1` in sorted active lessons).
   - Skips `0`-minute back-to-back Doppelstunden (`gapMinutes <= 0`). For `1..20` min breaks, notifies at `prevLesson.endTime`; for longer gaps (`Mittagspause` / `Freistunde`), notifies `15 min` before `nextLesson.startTime`.
   - Auto-deletes **5 minutes after `nextStartTime`** via both `NotificationCompat.Builder.setTimeoutAfter(...)` and a backup `ACTION_BREAK_EXPIRE` alarm, while chaining the next break immediately on fire.
-- **Settings vs Debug Separation:** All user-facing alarm/break toggles and missing-permission prompts (`SCHEDULE_EXACT_ALARM`, `USE_FULL_SCREEN_INTENT` on API 34+, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) live in `SettingsSheet`; test triggers (*5s Test-Wecker*, *Abend-Bestätigung testen*, *Pausen-Erinnerung testen*, *Hintergrund-Plan-Sync jetzt starten*) and live diagnostics live in the separate **Debug-Menü** inside `SettingsSheet`.
+- **Settings vs Developer Options Separation:** All user-facing alarm/break toggles and missing-permission prompts (`SCHEDULE_EXACT_ALARM`, `USE_FULL_SCREEN_INTENT` on API 34+, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) live in `SettingsSheet`; **Developer Options** (formerly `Debug-Menü`) inside `SettingsSheet` holds the `FEED & REDDIT MEMES` controls (`redditMemesEnabled` toggle, removable subreddit `InputChip`s, custom subreddit input), live diagnostics, and test triggers (*5s Test-Wecker*, *Abend-Bestätigung testen*, *Pausen-Erinnerung testen*, *Hintergrund-Plan-Sync jetzt starten*).
 
-### D. Doomscroll Feed (`DoomscrollFeed.kt` on `feat/doomscroll-feed`)
-- Fetches random German Wikipedia summaries (`https://de.wikipedia.org/api/rest_v1/page/random/summary`, `BATCH_SIZE = 8`), filters out disambiguations (`type != "standard"`), invalid `pageid <= 0`, and short stubs (`extract.length < 80`).
-- **State Hoisting:** `DoomscrollFeedState` and `LazyListState` are hoisted in `MainScreen` so switching tabs (`Plan` ↔ `IServ` ↔ `Feed`) preserves loaded cards and scroll offset.
+### D. Doomscroll Feed (`DoomscrollFeed.kt`)
+- **Default Behavior (Wikipedia-only):** Fetches random German Wikipedia summaries via a single MediaWiki Action API batch request (`WIKI_BATCH_URL`, `grnlimit=15`), avoiding HTTP 429 rate limits; filters out disambiguations, invalid `pageid <= 0`, and short stubs (`extract.length < 70`).
+- **Opt-in Reddit Memes (`PrefsManager.redditMemesEnabled`, `PrefsManager.memeSubreddits`):** Disabled by default (`false`). When enabled in **Developer Options**, interleaves static image memes (`.jpg`/`.jpeg`/`.png`, no NSFW/spoiler/stickied/quarantine, `BLOCKED_WORDS` title filter) from configured subreddits (default `wholesomememes`, `memes`, plus any user-added subreddits).
+  - Tries `https://old.reddit.com/r/<sub >/hot.json?limit=30&raw_json=1` first and automatically falls back to `https://meme-api.com/gimme/<sub>/15` when Reddit returns non-200 (e.g., 403/404 on mobile/unauthenticated requests).
+  - Memes render uncropped (`ContentScale.FillWidth`) once loaded, while Wikipedia thumbnails use a fixed `180.dp` `ContentScale.Crop` container. `imageCache` is memory-sized (`1/8` max heap in KB) with `RGB_565` decoding.
+- **State Hoisting:** `DoomscrollFeedState` and `LazyListState` are hoisted in `MainScreen` so switching tabs (`Plan` ↔ `IServ` ↔ `Feed`) preserves loaded cards and scroll offset; `updateFeedConfig` refreshes the feed when Developer Options change.
 - **Security:** `AndroidManifest.xml` sets `usesCleartextTraffic="false"`; `ensureHttpsUrl` upgrades any `http://`/`//` URLs to `https://`.
 
 ---
@@ -96,8 +99,8 @@ app/src/main/
 3. **Live Device UI (`adb` + `uiautomator dump` on `A142`):**
    - Verified 3-tab bar (`Plan (32)`, `IServ`, `Feed`) renders without text clipping.
    - Verified `Mein Plan` renders real AMGS lessons with `Schulbeginn`, start/end times (`07:55 bis 08:40`, etc.), and cancellation badges.
-   - Verified `SettingsSheet` renders `WECKER & ERINNERUNGEN` and `Debug-Menü`.
-   - Verified `Feed` tab loads live German Wikipedia summary cards with thumbnails and *„Artikel öffnen“* without crashes.
+   - Verified `SettingsSheet` renders `WECKER & ERINNERUNGEN` and `Developer Options` (with `FEED & REDDIT MEMES`, subreddit chips/input, `LIVE-DIAGNOSE`, and `TEST-AUSLÖSER`).
+   - Verified `Feed` tab loads Wikipedia-only by default, and loads interleaved Wikipedia + Reddit memes (`wholesomememes`, `memes`, and custom `programmerhumor` via `meme-api.com` fallback) when enabled in Developer Options.
 4. **Headless Chromium CSP/DOM Suite (`test_iserv_dom.mjs` in conversation scratch):** Verified `adoptedStyleSheets`, case separation (`E1` vs `e 1`, `ph` vs `PH`), teacher disambiguation (`s3 (Mr)` vs `s3 (Hr)`), and 3-column `Stunde | Beginn | Ende` rowspan extraction (`exit 0`, last run before `DoomscrollFeed.kt` addition; `JsInjector.kt` was not modified afterwards).
 
 ### Not Yet End-to-End Verified (Needs Real-World / Manual Testing)
