@@ -1,3 +1,12 @@
+## Disclaimer
+
+This is an independent, community-developed hobby project.
+
+This project is not affiliated with, endorsed by, sponsored by, or associated with IServ GmbH in any way.
+
+IServ is a registered trademark of IServ GmbH. All trademarks and other third-party rights belong to their respective owners.
+
+
 # IservSkin (`IServPlan`)
 
 Android app (`com.monkee.iservplan`) providing a personalized timetable viewer, smart school alarm, break reminders, and an optional Wikipedia/Reddit doomscroll feed around AMG Stuttgart's IServ portal.
