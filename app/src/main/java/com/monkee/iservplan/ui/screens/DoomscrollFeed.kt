@@ -3,8 +3,11 @@ package com.monkee.iservplan.ui.screens
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -53,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.monkee.iservplan.ui.components.AppStateCard
+import com.monkee.iservplan.ui.theme.AppAnim
 import com.monkee.iservplan.ui.theme.AppRadius
 import com.monkee.iservplan.ui.theme.AppSizes
 import com.monkee.iservplan.ui.theme.AppSpacing
@@ -60,9 +65,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -71,9 +74,8 @@ import java.net.URL
 
 // ─────────────────────────────────────────────────────────────
 //  Doomscroll-Feed: endloser Strom aus zufälligen Wikipedia-Artikeln.
-//  Keine neuen Dependencies (nur HttpURLConnection + org.json aus Android).
-//  State ist in DoomscrollFeedState gekapselt, damit Tab-Wechsel in
-//  MainScreen weder Artikel noch Scrollposition verlieren.
+//  Nutzt die MediaWiki Action-API als einzelne Batch-Anfrage (15 Artikel
+//  pro Request statt 8 parallelen REST-Calls -> kein HTTP-429-Rate-Limit).
 // ─────────────────────────────────────────────────────────────
 
 internal data class FeedItem(
@@ -84,9 +86,15 @@ internal data class FeedItem(
     val thumbUrl: String?
 )
 
-private const val WIKI_RANDOM = "https://de.wikipedia.org/api/rest_v1/page/random/summary"
-private const val USER_AGENT = "IservSkin/1.0 (Schulprojekt)"
-private const val BATCH_SIZE = 8
+private const val WIKI_BATCH_URL =
+    "https://de.wikipedia.org/w/api.php?action=query&format=json" +
+        "&generator=random&grnnamespace=0&grnlimit=15" +
+        "&prop=extracts|pageimages|info|pageprops" +
+        "&exintro=1&explaintext=1&exchars=460" +
+        "&piprop=thumbnail&pithumbsize=480" +
+        "&inprop=url&ppprop=disambiguation"
+
+private const val USER_AGENT = "IservPlanAndroid/1.0 (https://github.com/whicu113/IservSkin)"
 
 private fun ensureHttpsUrl(raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -98,51 +106,69 @@ private fun ensureHttpsUrl(raw: String?): String? {
     }
 }
 
-private suspend fun fetchOneArticle(): FeedItem? = withContext(Dispatchers.IO) {
+private data class BatchFetchResult(
+    val items: List<FeedItem>,
+    val errorHint: String? = null
+)
+
+private suspend fun fetchArticleBatch(): BatchFetchResult = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
     try {
-        conn = (URL(WIKI_RANDOM).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 8_000
+        conn = (URL(WIKI_BATCH_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", USER_AGENT)
         }
-        if (conn.responseCode != HttpURLConnection.HTTP_OK) return@withContext null
+        val code = conn.responseCode
+        if (code == 429) {
+            return@withContext BatchFetchResult(emptyList(), "Wikipedia-Limit kurz erreicht – tippe auf Erneut versuchen.")
+        }
+        if (code != HttpURLConnection.HTTP_OK) {
+            return@withContext BatchFetchResult(emptyList(), "Server-Antwort HTTP $code")
+        }
 
-        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-        if (json.optString("type") != "standard") return@withContext null
-        val pageId = json.optLong("pageid", -1L)
-        if (pageId <= 0L) return@withContext null
+        val root = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val pages = root.optJSONObject("query")?.optJSONObject("pages")
+            ?: return@withContext BatchFetchResult(emptyList())
 
-        val title = json.optString("title").trim()
-        val extract = json.optString("extract").trim()
-        if (title.isEmpty() || extract.length < 80) return@withContext null
+        val parsed = ArrayList<FeedItem>(15)
+        val keys = pages.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val page = pages.optJSONObject(key) ?: continue
+            val pageProps = page.optJSONObject("pageprops")
+            if (pageProps != null && pageProps.has("disambiguation")) continue
 
-        val urls = json.optJSONObject("content_urls")
-        val pageUrl = ensureHttpsUrl(
-            urls?.optJSONObject("mobile")?.optString("page")
-                ?: urls?.optJSONObject("desktop")?.optString("page")
-        ) ?: return@withContext null
+            val pageId = page.optLong("pageid", -1L)
+            if (pageId <= 0L) continue
 
-        FeedItem(
-            id = pageId,
-            title = title,
-            extract = extract,
-            url = pageUrl,
-            thumbUrl = ensureHttpsUrl(json.optJSONObject("thumbnail")?.optString("source"))
-        )
+            val title = page.optString("title").trim()
+            val extract = page.optString("extract").trim()
+            if (title.isEmpty() || extract.length < 70) continue
+
+            val pageUrl = ensureHttpsUrl(page.optString("fullurl")) ?: continue
+            val thumb = ensureHttpsUrl(page.optJSONObject("thumbnail")?.optString("source"))
+
+            parsed.add(
+                FeedItem(
+                    id = pageId,
+                    title = title,
+                    extract = extract,
+                    url = pageUrl,
+                    thumbUrl = thumb
+                )
+            )
+        }
+        BatchFetchResult(parsed.shuffled())
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
-        null
+        BatchFetchResult(emptyList(), "Verbindung fehlgeschlagen. Prüfe deine Internetverbindung.")
     } finally {
         conn?.disconnect()
     }
-}
-
-private suspend fun fetchBatch(count: Int): List<FeedItem> = coroutineScope {
-    (1..count).map { async { fetchOneArticle() } }.awaitAll().filterNotNull()
 }
 
 internal class DoomscrollFeedState {
@@ -151,16 +177,31 @@ internal class DoomscrollFeedState {
         private set
     var failed by mutableStateOf(false)
         private set
+    var errorMessage by mutableStateOf<String?>(null)
+        private set
     private val seen = HashSet<Long>()
     private var fetchJob: Job? = null
 
     fun requestMore(scope: CoroutineScope) {
         if (loading || failed) return
         loading = true
+        errorMessage = null
         fetchJob = scope.launch {
             try {
-                val fresh = fetchBatch(BATCH_SIZE).filter { seen.add(it.id) }
-                if (fresh.isEmpty()) failed = true else items.addAll(fresh)
+                var result = fetchArticleBatch()
+                var fresh = result.items.filter { seen.add(it.id) }
+                // One quiet retry after short pause if empty (e.g. brief 429/timeout)
+                if (fresh.isEmpty()) {
+                    delay(900L)
+                    result = fetchArticleBatch()
+                    fresh = result.items.filter { seen.add(it.id) }
+                }
+                if (fresh.isEmpty()) {
+                    failed = true
+                    errorMessage = result.errorHint ?: "Weitere Artikel konnten gerade nicht geladen werden."
+                } else {
+                    items.addAll(fresh)
+                }
             } finally {
                 loading = false
             }
@@ -169,6 +210,7 @@ internal class DoomscrollFeedState {
 
     fun retry(scope: CoroutineScope) {
         failed = false
+        errorMessage = null
         requestMore(scope)
     }
 
@@ -176,13 +218,14 @@ internal class DoomscrollFeedState {
         fetchJob?.cancel()
         loading = false
         failed = false
+        errorMessage = null
         items.clear()
         seen.clear()
         requestMore(scope)
     }
 }
 
-private val imageCache = LruCache<String, Bitmap>(40)
+private val imageCache = LruCache<String, Bitmap>(32)
 
 private fun downloadBitmap(url: String): Bitmap? {
     imageCache.get(url)?.let { if (!it.isRecycled) return it }
@@ -194,7 +237,10 @@ private fun downloadBitmap(url: String): Bitmap? {
             setRequestProperty("User-Agent", USER_AGENT)
         }
         if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
-        conn.inputStream.use { BitmapFactory.decodeStream(it) }
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        conn.inputStream.use { BitmapFactory.decodeStream(it, null, opts) }
             ?.also { imageCache.put(url, it) }
     } catch (_: Exception) {
         null
@@ -213,15 +259,27 @@ private fun FeedImage(url: String) {
             value = withContext(Dispatchers.IO) { downloadBitmap(url) }
         }
     }
-    bitmap?.takeIf { !it.isRecycled }?.let { bmp ->
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(180.dp)
-        )
+    // Fixed 180.dp container prevents card height jumps while scrolling
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(180.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+    ) {
+        Crossfade(
+            targetState = bitmap?.takeIf { !it.isRecycled },
+            animationSpec = tween(AppAnim.fastMs),
+            label = "feedImg"
+        ) { bmp ->
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
     }
 }
 
@@ -241,7 +299,7 @@ internal fun DoomscrollFeed(
             if (total == 0) true
             else {
                 val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 4
+                lastVisible >= total - 6
             }
         }
     }
@@ -261,7 +319,7 @@ internal fun DoomscrollFeed(
                 AppStateCard(
                     icon = Icons.Rounded.WifiOff,
                     title = "Feed konnte nicht geladen werden",
-                    subtitle = "Prüfe deine Internetverbindung oder tippe auf „Erneut versuchen“.",
+                    subtitle = state.errorMessage ?: "Prüfe deine Internetverbindung oder tippe auf „Erneut versuchen“.",
                     actionLabel = "Erneut versuchen",
                     onAction = { state.retry(scope) },
                     isError = true,
@@ -292,6 +350,7 @@ internal fun DoomscrollFeed(
                     FeedFooter(
                         isInitial = state.items.isEmpty(),
                         failed = state.failed,
+                        errorMessage = state.errorMessage,
                         onRetry = { state.retry(scope) }
                     )
                 }
@@ -339,7 +398,7 @@ private fun FeedCard(item: FeedItem, onOpen: () -> Unit) {
                 )
                 TextButton(onClick = onOpen) {
                     Text("Artikel öffnen")
-                    Spacer(modifier = Modifier.widthIn(min = AppSpacing.xxs))
+                    Spacer(modifier = Modifier.width(AppSpacing.xxs))
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
@@ -355,6 +414,7 @@ private fun FeedCard(item: FeedItem, onOpen: () -> Unit) {
 private fun FeedFooter(
     isInitial: Boolean,
     failed: Boolean,
+    errorMessage: String?,
     onRetry: () -> Unit
 ) {
     Box(
@@ -369,7 +429,7 @@ private fun FeedFooter(
                 modifier = Modifier.padding(horizontal = AppSpacing.lg)
             ) {
                 Text(
-                    text = "Weitere Artikel konnten nicht geladen werden. Prüfe deine Internetverbindung.",
+                    text = errorMessage ?: "Weitere Artikel konnten nicht geladen werden.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

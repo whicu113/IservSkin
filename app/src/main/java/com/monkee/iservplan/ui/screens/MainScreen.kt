@@ -118,8 +118,12 @@ fun MainScreen(
     var cancelledEntries by remember { mutableIntStateOf(0) }
     var changedEntries by remember { mutableIntStateOf(0) }
     var scannedSlots by remember { mutableIntStateOf(0) }
-    var planDate by remember { mutableStateOf("") }
-    var weeklyLessons by remember { mutableStateOf<List<Lesson>>(emptyList()) }
+    var planDate by remember { mutableStateOf(prefsManager.cachedPlanDate) }
+    var weeklyLessons by remember {
+        mutableStateOf(
+            if (courses.isNotEmpty()) prefsManager.getCachedWeeklyLessons() else emptyList()
+        )
+    }
 
     var showSettingsSheet by remember { mutableStateOf(false) }
     var alarmEnabled by remember { mutableStateOf(prefsManager.alarmEnabled) }
@@ -581,12 +585,16 @@ fun MainScreen(
                                             "scanned=${stats.scanned} date=${stats.date}"
                                     )
                                     post {
-                                        totalEntries = stats.total
-                                        cancelledEntries = stats.cancelled
-                                        changedEntries = stats.changed
-                                        scannedSlots = stats.scanned
-                                        if (stats.date.isNotBlank()) {
-                                            planDate = stats.date
+                                        val onTimetablePage =
+                                            currentUrl.contains("/timetable") || currentUrl.contains("/plan")
+                                        if (onTimetablePage || weeklyLessons.isEmpty()) {
+                                            totalEntries = stats.total
+                                            cancelledEntries = stats.cancelled
+                                            changedEntries = stats.changed
+                                            scannedSlots = stats.scanned
+                                            if (stats.date.isNotBlank()) {
+                                                planDate = stats.date
+                                            }
                                         }
                                     }
                                 }
@@ -596,20 +604,30 @@ fun MainScreen(
                                     val parsed = PlanParser.parseWeeklyLessons(json)
                                     Log.i(TAG, "Extracted ${parsed.size} filtered lessons")
                                     post {
-                                        weeklyLessons = parsed
+                                        val onTimetablePage =
+                                            currentUrl.contains("/timetable") || currentUrl.contains("/plan")
                                         if (parsed.isNotEmpty()) {
+                                            if (!onTimetablePage && weeklyLessons.isNotEmpty()) {
+                                                // Do not overwrite a full /timetable plan with partial iDesk widget entries
+                                                return@post
+                                            }
                                             autoNavPending = false
-                                            prefsManager.saveWeeklyPlan(parsed, planDate)
-                                            alarmSyncState = SchoolAlarmScheduler.syncAlarm(
-                                                context = context,
-                                                prefsManager = prefsManager,
-                                                lessonsOverride = parsed
-                                            )
-                                            nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
-                                                context = context,
-                                                prefsManager = prefsManager,
-                                                lessonsOverride = parsed
-                                            )
+                                            if (parsed != weeklyLessons) {
+                                                weeklyLessons = parsed
+                                                prefsManager.saveWeeklyPlan(parsed, planDate)
+                                                alarmSyncState = SchoolAlarmScheduler.syncAlarm(
+                                                    context = context,
+                                                    prefsManager = prefsManager,
+                                                    lessonsOverride = parsed
+                                                )
+                                                nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(
+                                                    context = context,
+                                                    prefsManager = prefsManager,
+                                                    lessonsOverride = parsed
+                                                )
+                                            }
+                                        } else if (courses.isEmpty()) {
+                                            weeklyLessons = emptyList()
                                         }
                                     }
                                 }
@@ -675,17 +693,20 @@ fun MainScreen(
                                         if (autoNav && !hasAutoNavigated &&
                                             !url.contains("/timetable") && !url.contains("/plan")
                                         ) {
-                                            hasAutoNavigated = true
                                             autoNavPending = true
                                             view.evaluateJavascript(
                                                 JsInjector.buildSmartNavigateToPlanScript()
                                             ) { navResult ->
                                                 Log.i(TAG, "AutoNav: $navResult")
-                                                if (navResult != "true") {
+                                                val navigated = navResult?.contains("navigated:") == true
+                                                if (navigated) {
+                                                    hasAutoNavigated = true
+                                                } else {
                                                     autoNavPending = false
                                                 }
                                             }
                                         } else if (url.contains("/timetable") || url.contains("/plan")) {
+                                            hasAutoNavigated = true
                                             autoNavPending = false
                                         }
                                         triggerFilter(false)
