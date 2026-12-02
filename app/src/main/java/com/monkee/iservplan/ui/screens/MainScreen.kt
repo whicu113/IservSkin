@@ -25,6 +25,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +75,7 @@ import kotlinx.coroutines.launch
 private const val TAG = "IServPlan"
 private const val VIEW_MODE_NATIVE = 0
 private const val VIEW_MODE_WEB = 1
+private const val VIEW_MODE_FEED = 2
 
 /**
  * Main screen:
@@ -106,8 +108,10 @@ fun MainScreen(
     var hasAutoNavigated by remember { mutableStateOf(false) }
     var autoNavPending by remember { mutableStateOf(false) }
 
-    // View mode: VIEW_MODE_NATIVE (default) = Mein Plan, VIEW_MODE_WEB = Skinned IServ Live WebView
+    // View mode: VIEW_MODE_NATIVE (default) = Mein Plan, VIEW_MODE_WEB = IServ, VIEW_MODE_FEED = Feed
     var viewMode by remember { mutableIntStateOf(VIEW_MODE_NATIVE) }
+    val feedState = remember { DoomscrollFeedState() }
+    val feedListState = rememberLazyListState()
 
     // Live counts, extracted date & lessons from JavaScript
     var totalEntries by remember { mutableIntStateOf(0) }
@@ -244,8 +248,8 @@ fun MainScreen(
     val isAuthPage = currentUrl.contains("/login") || currentUrl.contains("/auth/auth")
     val showingNativePlan = viewMode == VIEW_MODE_NATIVE && !isAuthPage
 
-    BackHandler(enabled = viewMode == VIEW_MODE_WEB) {
-        if (canGoBack) {
+    BackHandler(enabled = viewMode == VIEW_MODE_WEB || viewMode == VIEW_MODE_FEED) {
+        if (viewMode == VIEW_MODE_WEB && canGoBack) {
             webView?.goBack()
         } else {
             viewMode = VIEW_MODE_NATIVE
@@ -320,10 +324,14 @@ fun MainScreen(
                     }
                 },
                 navigationIcon = {
-                    if (viewMode == VIEW_MODE_WEB) {
+                    if (viewMode == VIEW_MODE_WEB || viewMode == VIEW_MODE_FEED) {
                         IconButton(
                             onClick = {
-                                if (canGoBack) webView?.goBack() else viewMode = VIEW_MODE_NATIVE
+                                if (viewMode == VIEW_MODE_WEB && canGoBack) {
+                                    webView?.goBack()
+                                } else {
+                                    viewMode = VIEW_MODE_NATIVE
+                                }
                             }
                         ) {
                             Icon(
@@ -334,21 +342,27 @@ fun MainScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { triggerFilter(true) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.FilterAlt,
-                            contentDescription = "Stundenplan-Filter erneut anwenden"
-                        )
+                    if (viewMode != VIEW_MODE_FEED) {
+                        IconButton(onClick = { triggerFilter(true) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.FilterAlt,
+                                contentDescription = "Stundenplan-Filter erneut anwenden"
+                            )
+                        }
                     }
                     IconButton(
                         onClick = {
-                            loadErrorMessage = null
-                            webView?.reload()
+                            if (viewMode == VIEW_MODE_FEED) {
+                                feedState.refresh(scope)
+                            } else {
+                                loadErrorMessage = null
+                                webView?.reload()
+                            }
                         }
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Seite neu laden"
+                            contentDescription = if (viewMode == VIEW_MODE_FEED) "Feed neu laden" else "Seite neu laden"
                         )
                     }
                     IconButton(onClick = { showSettingsSheet = true }) {
@@ -370,79 +384,81 @@ fun MainScreen(
                 .padding(padding)
         ) {
             // ── Active Courses Strip ──
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xxs),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
-                    ) {
-                        Text(
-                            text = "Kurse",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+            if (viewMode != VIEW_MODE_FEED) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xxs),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                        ) {
+                            Text(
+                                text = "Kurse",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
 
-                        courses.forEach { c ->
-                            InputChip(
-                                selected = true,
-                                onClick = {},
+                            courses.forEach { c ->
+                                InputChip(
+                                    selected = true,
+                                    onClick = {},
+                                    shape = RoundedCornerShape(AppRadius.sm),
+                                    label = {
+                                        Text(
+                                            text = c,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Kurs $c entfernen",
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clickable {
+                                                    prefsManager.removeCourse(c)
+                                                    courses = prefsManager.courses
+                                                    triggerFilter(false)
+                                                    scope.launch {
+                                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                                        snackbarHostState.showSnackbar(
+                                                            message = "Kurs „$c“ entfernt",
+                                                            duration = SnackbarDuration.Short
+                                                        )
+                                                    }
+                                                }
+                                        )
+                                    }
+                                )
+                            }
+
+                            AssistChip(
+                                onClick = onNavigateToSetup,
                                 shape = RoundedCornerShape(AppRadius.sm),
                                 label = {
                                     Text(
-                                        text = c,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold
+                                        text = "Verwalten",
+                                        style = MaterialTheme.typography.labelMedium
                                     )
                                 },
-                                trailingIcon = {
+                                leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Kurs $c entfernen",
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .clickable {
-                                                prefsManager.removeCourse(c)
-                                                courses = prefsManager.courses
-                                                triggerFilter(false)
-                                                scope.launch {
-                                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                                    snackbarHostState.showSnackbar(
-                                                        message = "Kurs „$c“ entfernt",
-                                                        duration = SnackbarDuration.Short
-                                                    )
-                                                }
-                                            }
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(AppSizes.iconSmall)
                                     )
                                 }
                             )
                         }
-
-                        AssistChip(
-                            onClick = onNavigateToSetup,
-                            shape = RoundedCornerShape(AppRadius.sm),
-                            label = {
-                                Text(
-                                    text = "Verwalten",
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(AppSizes.iconSmall)
-                                )
-                            }
-                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                 }
             }
 
@@ -461,7 +477,7 @@ fun MainScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val planLabel = if (weeklyLessons.isNotEmpty()) {
-                                "Mein Plan (${weeklyLessons.size})"
+                                "Plan (${weeklyLessons.size})"
                             } else {
                                 "Mein Plan"
                             }
@@ -469,7 +485,8 @@ fun MainScreen(
                                 selectedIndex = viewMode,
                                 options = listOf(
                                     planLabel to Icons.Rounded.CalendarMonth,
-                                    "IServ Plan" to Icons.Rounded.Language
+                                    "IServ" to Icons.Rounded.Language,
+                                    "Feed" to Icons.Rounded.DynamicFeed
                                 ),
                                 onSelect = { idx ->
                                     if (idx == VIEW_MODE_NATIVE && weeklyLessons.isEmpty()) {
@@ -512,7 +529,7 @@ fun MainScreen(
 
             // ── Loading Indicator ──
             AnimatedVisibility(
-                visible = isLoading,
+                visible = isLoading && viewMode != VIEW_MODE_FEED,
                 enter = fadeIn(tween(AppAnim.fastMs)),
                 exit = fadeOut(tween(AppAnim.fastMs))
             ) {
@@ -723,8 +740,15 @@ fun MainScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Friendly Main-Frame Error Overlay
-                if (loadErrorMessage != null && (!showingNativePlan || weeklyLessons.isEmpty())) {
+                if (viewMode == VIEW_MODE_FEED && !isAuthPage) {
+                    DoomscrollFeed(
+                        state = feedState,
+                        listState = feedListState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                    )
+                } else if (loadErrorMessage != null && (!showingNativePlan || weeklyLessons.isEmpty())) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
