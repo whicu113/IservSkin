@@ -153,7 +153,9 @@ object SchoolAlarmScheduler {
         val plan = PlanParser.calculateNextWakeAlarm(
             lessons = lessons,
             leadMinutes = prefsManager.alarmLeadMinutes,
-            now = now
+            now = now,
+            wednesdayAbConfig = prefsManager.wednesdayAbConfig,
+            holidays = prefsManager.holidays
         )
         if (plan == null) {
             cancelAlarm(context)
@@ -357,7 +359,13 @@ object SchoolAlarmScheduler {
         leadMinutes: Int
     ): Boolean {
         if (!canScheduleExactAlarms(context)) return false
-        val preview = PlanParser.calculateNextWakeAlarm(lessons, leadMinutes)
+        val prefs = PrefsManager(context)
+        val preview = PlanParser.calculateNextWakeAlarm(
+            lessons = lessons,
+            leadMinutes = leadMinutes,
+            wednesdayAbConfig = prefs.wednesdayAbConfig,
+            holidays = prefs.holidays
+        )
         val triggerMillis = System.currentTimeMillis() + seconds * 1000L
         val nowTime = LocalDateTime.ofInstant(
             Instant.ofEpochMilli(triggerMillis),
@@ -526,7 +534,12 @@ object SchoolAlarmScheduler {
         }
 
         val lessons = lessonsOverride ?: prefsManager.getCachedWeeklyLessons()
-        val plan = PlanParser.calculateNextBreakNotification(lessons = lessons, now = now)
+        val plan = PlanParser.calculateNextBreakNotification(
+            lessons = lessons,
+            now = now,
+            wednesdayAbConfig = prefsManager.wednesdayAbConfig,
+            holidays = prefsManager.holidays
+        )
         if (plan == null) {
             cancelBreakReminder(context)
             return null

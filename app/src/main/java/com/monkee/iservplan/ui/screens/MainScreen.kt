@@ -62,11 +62,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.monkee.iservplan.alarm.BackgroundSyncManager
 import com.monkee.iservplan.alarm.SchoolAlarmScheduler
+import com.monkee.iservplan.data.AbWeekCalendar
+import com.monkee.iservplan.data.DayWeekStatus
+import com.monkee.iservplan.data.HolidayKind
+import com.monkee.iservplan.data.HolidayPeriod
 import com.monkee.iservplan.data.JsInjector
 import com.monkee.iservplan.data.PlanParser
 import com.monkee.iservplan.data.PrefsManager
+import com.monkee.iservplan.data.SchoolWeekType
 import com.monkee.iservplan.model.Lesson
 import com.monkee.iservplan.model.LessonStatus
+import com.monkee.iservplan.model.WednesdayAbConfig
 import com.monkee.iservplan.ui.components.AppSegmentedSwitch
 import com.monkee.iservplan.ui.components.AppSettingsToggleRow
 import com.monkee.iservplan.ui.components.AppSkeletonSchedule
@@ -113,6 +119,8 @@ fun MainScreen(
 
     var redditMemesEnabled by remember { mutableStateOf(prefsManager.redditMemesEnabled) }
     var memeSubreddits by remember { mutableStateOf(prefsManager.memeSubreddits) }
+    var wednesdayAbConfig by remember { mutableStateOf(prefsManager.wednesdayAbConfig) }
+    var holidays by remember { mutableStateOf(prefsManager.holidays) }
 
     // View mode: VIEW_MODE_NATIVE (default) = Mein Plan, VIEW_MODE_WEB = IServ, VIEW_MODE_FEED = Feed
     var viewMode by remember { mutableIntStateOf(VIEW_MODE_NATIVE) }
@@ -818,6 +826,8 @@ fun MainScreen(
                         planDate = planDate,
                         cancelledCount = cancelledEntries,
                         courses = courses,
+                        wednesdayAbConfig = wednesdayAbConfig,
+                        holidays = holidays,
                         onSwitchToWeb = { viewMode = VIEW_MODE_WEB },
                         onJumpToPlan = {
                             viewMode = VIEW_MODE_WEB
@@ -858,11 +868,20 @@ fun MainScreen(
         val effectiveLessons = remember(weeklyLessons) {
             weeklyLessons.ifEmpty { prefsManager.getCachedWeeklyLessons() }
         }
-        val alarmPreview = remember(effectiveLessons, alarmLeadMinutes) {
-            PlanParser.calculateNextWakeAlarm(effectiveLessons, alarmLeadMinutes)
+        val alarmPreview = remember(effectiveLessons, alarmLeadMinutes, wednesdayAbConfig, holidays) {
+            PlanParser.calculateNextWakeAlarm(
+                lessons = effectiveLessons,
+                leadMinutes = alarmLeadMinutes,
+                wednesdayAbConfig = wednesdayAbConfig,
+                holidays = holidays
+            )
         }
-        val breakPreview = remember(effectiveLessons, nextBreakPlan) {
-            nextBreakPlan ?: PlanParser.calculateNextBreakNotification(effectiveLessons)
+        val breakPreview = remember(effectiveLessons, nextBreakPlan, wednesdayAbConfig, holidays) {
+            nextBreakPlan ?: PlanParser.calculateNextBreakNotification(
+                lessons = effectiveLessons,
+                wednesdayAbConfig = wednesdayAbConfig,
+                holidays = holidays
+            )
         }
         val bgSyncLabel = remember(
             prefsManager.lastBackgroundSyncMillis,
@@ -891,6 +910,9 @@ fun MainScreen(
             autoNav = autoNav,
             redditMemesEnabled = redditMemesEnabled,
             memeSubreddits = memeSubreddits,
+            courses = courses,
+            wednesdayAbConfig = wednesdayAbConfig,
+            holidays = holidays,
             alarmEnabled = alarmEnabled,
             alarmLeadMinutes = alarmLeadMinutes,
             eveningNoticeEnabled = eveningNoticeEnabled,
@@ -932,6 +954,24 @@ fun MainScreen(
             onRemoveSubreddit = { sub ->
                 prefsManager.removeMemeSubreddit(sub)
                 memeSubreddits = prefsManager.memeSubreddits
+            },
+            onWednesdayAbConfigChange = { updated ->
+                wednesdayAbConfig = updated
+                prefsManager.wednesdayAbConfig = updated
+                alarmSyncState = SchoolAlarmScheduler.syncAlarm(context, prefsManager, effectiveLessons)
+                nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(context, prefsManager, effectiveLessons)
+            },
+            onHolidaysChange = { updated ->
+                holidays = updated
+                prefsManager.holidays = updated
+                alarmSyncState = SchoolAlarmScheduler.syncAlarm(context, prefsManager, effectiveLessons)
+                nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(context, prefsManager, effectiveLessons)
+            },
+            onResetHolidays = {
+                prefsManager.resetHolidaysToDefault()
+                holidays = prefsManager.holidays
+                alarmSyncState = SchoolAlarmScheduler.syncAlarm(context, prefsManager, effectiveLessons)
+                nextBreakPlan = SchoolAlarmScheduler.syncBreakReminder(context, prefsManager, effectiveLessons)
             },
             onAlarmToggle = { enable ->
                 if (enable) {
@@ -1084,11 +1124,20 @@ private fun NativeWeeklyPlanView(
     planDate: String,
     cancelledCount: Int,
     courses: List<String>,
+    wednesdayAbConfig: WednesdayAbConfig,
+    holidays: List<HolidayPeriod>,
     onSwitchToWeb: () -> Unit,
     onJumpToPlan: () -> Unit,
     onEditCourses: () -> Unit,
     onClickWebButton: (String) -> Unit
 ) {
+    val wednesdayDate = remember(planDate) {
+        PlanParser.resolveWednesdayDateForPlan(planDate)
+    }
+    val wednesdayStatus = remember(wednesdayDate, holidays) {
+        AbWeekCalendar.getDayStatus(wednesdayDate, holidays)
+    }
+
     val availableDays = remember(lessons) {
         PlanParser.buildAvailableDays(lessons)
     }
@@ -1106,14 +1155,18 @@ private fun NativeWeeklyPlanView(
         }
     }
 
-    val dayLessons = remember(lessons, selectedDay, availableDays) {
-        lessons
-            .filter {
-                it.day.equals(selectedDay, ignoreCase = true) ||
-                    it.day.startsWith(selectedDay, ignoreCase = true) ||
-                    availableDays.size == 1
-            }
-            .sortedBy { PlanParser.resolvePeriodTime(it.period).sortMinutes }
+    val dayLessons = remember(lessons, selectedDay, availableDays, wednesdayDate, wednesdayAbConfig, holidays) {
+        val raw = lessons.filter {
+            it.day.equals(selectedDay, ignoreCase = true) ||
+                it.day.startsWith(selectedDay, ignoreCase = true) ||
+                availableDays.size == 1
+        }
+        val filtered = if (selectedDay.startsWith("Mittwoch", ignoreCase = true)) {
+            PlanParser.applyWednesdayAbFilter(raw, wednesdayDate, wednesdayAbConfig, holidays)
+        } else {
+            raw
+        }
+        filtered.sortedBy { PlanParser.resolvePeriodTime(it.period).sortMinutes }
     }
 
     val dayStartSummary = remember(dayLessons) {
@@ -1341,6 +1394,39 @@ private fun NativeWeeklyPlanView(
                         verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
                         contentPadding = PaddingValues(bottom = AppSpacing.lg)
                     ) {
+                        if (selectedDay.startsWith("Mittwoch", ignoreCase = true)) {
+                            item(key = "wednesday_ab_badge") {
+                                val badgeText = when (wednesdayStatus) {
+                                    is DayWeekStatus.Holiday ->
+                                        "Ferien (${wednesdayStatus.period.kind.label}) · kein regulärer Unterricht"
+                                    is DayWeekStatus.SchoolWeek -> {
+                                        val weekLabel = "Woche ${wednesdayStatus.weekType.name}"
+                                        if (wednesdayAbConfig.enabled) {
+                                            val course = if (wednesdayStatus.weekType == SchoolWeekType.A) {
+                                                wednesdayAbConfig.weekACourse.ifBlank { "Kein Unterricht" }
+                                            } else {
+                                                wednesdayAbConfig.weekBCourse.ifBlank { "Kein Unterricht" }
+                                            }
+                                            "$weekLabel · 1./2. Std.: $course"
+                                        } else {
+                                            "$weekLabel (A/B-Filter in Einstellungen konfigurierbar)"
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(AppRadius.md),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs)
+                                    )
+                                }
+                            }
+                        }
                         if (dayStartSummary != null) {
                             item(key = "day_start_summary") {
                                 DayStartSummaryCard(
@@ -1617,6 +1703,9 @@ private fun SettingsSheet(
     autoNav: Boolean,
     redditMemesEnabled: Boolean,
     memeSubreddits: List<String>,
+    courses: List<String>,
+    wednesdayAbConfig: WednesdayAbConfig,
+    holidays: List<HolidayPeriod>,
     alarmEnabled: Boolean,
     alarmLeadMinutes: Int,
     eveningNoticeEnabled: Boolean,
@@ -1636,6 +1725,9 @@ private fun SettingsSheet(
     onRedditMemesToggle: (Boolean) -> Unit,
     onAddSubreddit: (String) -> Boolean,
     onRemoveSubreddit: (String) -> Unit,
+    onWednesdayAbConfigChange: (WednesdayAbConfig) -> Unit,
+    onHolidaysChange: (List<HolidayPeriod>) -> Unit,
+    onResetHolidays: () -> Unit,
     onAlarmToggle: (Boolean) -> Unit,
     onAlarmLeadChange: (Int) -> Unit,
     onEveningNoticeChange: (Boolean, Int) -> Unit,
@@ -1653,6 +1745,14 @@ private fun SettingsSheet(
     onEditCourses: () -> Unit
 ) {
     var inDebugMenu by remember { mutableStateOf(false) }
+    var inHolidayMenu by remember { mutableStateOf(false) }
+    val todayStatus = remember(holidays) {
+        AbWeekCalendar.getDayStatus(java.time.LocalDate.now(), holidays)
+    }
+    val todayStatusLabel = when (todayStatus) {
+        is DayWeekStatus.Holiday -> "Ferien: ${todayStatus.period.kind.label}"
+        is DayWeekStatus.SchoolWeek -> "Aktuell: ${todayStatus.weekType.name}-Woche"
+    }
     val activeAlarmPlan = when (alarmSyncState) {
         is SchoolAlarmScheduler.AlarmSyncState.Scheduled -> alarmSyncState.plan
         is SchoolAlarmScheduler.AlarmSyncState.NeedsExactAlarmPermission -> alarmSyncState.plan
@@ -1680,7 +1780,7 @@ private fun SettingsSheet(
                     .padding(horizontal = AppSpacing.xxl)
                     .padding(bottom = AppSpacing.xxl)
             ) {
-                if (!inDebugMenu) {
+                if (!inDebugMenu && !inHolidayMenu) {
                     // ── Main Settings Header ──
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2004,6 +2104,120 @@ private fun SettingsSheet(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(AppSpacing.lg))
 
+                    Text(
+                        text = "MITTWOCH A/B-WOCHE (1./2. STD.)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    AppSettingsToggleRow(
+                        icon = Icons.Rounded.EventRepeat,
+                        title = "Mittwoch A/B-Filter",
+                        subtitle = "Ordnet 1./2. Std. am Mittwoch der A- oder B-Woche zu",
+                        checked = wednesdayAbConfig.enabled,
+                        onCheckedChange = { enabled ->
+                            onWednesdayAbConfigChange(wednesdayAbConfig.copy(enabled = enabled))
+                        }
+                    )
+
+                    AnimatedVisibility(
+                        visible = wednesdayAbConfig.enabled,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = AppSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(AppSpacing.sm)
+                        ) {
+                            val courseOptions = listOf("") + courses
+                            Text(
+                                text = "A-Woche (1./2. Std.)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                            ) {
+                                courseOptions.forEach { option ->
+                                    val label = option.ifBlank { "Kein Unterricht" }
+                                    FilterChip(
+                                        selected = wednesdayAbConfig.weekACourse == option,
+                                        onClick = {
+                                            onWednesdayAbConfigChange(wednesdayAbConfig.copy(weekACourse = option))
+                                        },
+                                        label = { Text(label) }
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "B-Woche (1./2. Std.)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                            ) {
+                                courseOptions.forEach { option ->
+                                    val label = option.ifBlank { "Kein Unterricht" }
+                                    FilterChip(
+                                        selected = wednesdayAbConfig.weekBCourse == option,
+                                        onClick = {
+                                            onWednesdayAbConfigChange(wednesdayAbConfig.copy(weekBCourse = option))
+                                        },
+                                        label = { Text(label) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(AppRadius.sm))
+                            .clickable { inHolidayMenu = true }
+                            .padding(vertical = AppSpacing.sm, horizontal = AppSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CalendarMonth,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(AppSizes.iconMedium)
+                        )
+                        Spacer(modifier = Modifier.width(AppSpacing.md))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Ferien & A/B-Kalender",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "$todayStatusLabel · Ferien pro Schuljahr verwalten",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.md))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(AppSpacing.lg))
+
                     OutlinedButton(
                         onClick = onEditCourses,
                         modifier = Modifier
@@ -2079,6 +2293,228 @@ private fun SettingsSheet(
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                } else if (inHolidayMenu) {
+                    // ── Holiday & A/B Calendar Management ──
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { inHolidayMenu = false }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Zurück zu den Einstellungen"
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(AppSpacing.xs))
+                        Surface(
+                            modifier = Modifier.size(36.dp),
+                            shape = RoundedCornerShape(AppRadius.sm),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CalendarMonth,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(AppSizes.iconMedium)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(AppSpacing.md))
+                        Column {
+                            Text(
+                                text = "Ferien & A/B-Kalender",
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = "Nach jeder Ferienzeit startet A-Woche neu",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.md))
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AppRadius.md),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    ) {
+                        Column(modifier = Modifier.padding(AppSpacing.md)) {
+                            Text(
+                                text = todayStatusLabel,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (todayStatus is DayWeekStatus.Holiday) {
+                                val nextStart = AbWeekCalendar.firstSchoolDayAfter(todayStatus.period, holidays)
+                                Text(
+                                    text = "Nächster Unterricht (A-Woche): $nextStart",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.lg))
+
+                    var schoolYearInput by remember { mutableStateOf("2027/28") }
+                    var selectedKind by remember { mutableStateOf(HolidayKind.HERBST) }
+                    var startInput by remember { mutableStateOf("") }
+                    var endInput by remember { mutableStateOf("") }
+                    var holidayError by remember { mutableStateOf<String?>(null) }
+
+                    Text(
+                        text = "FERIENZEIT HINZUFÜGEN",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                        verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                    ) {
+                        HolidayKind.entries.forEach { kind ->
+                            FilterChip(
+                                selected = selectedKind == kind,
+                                onClick = { selectedKind = kind },
+                                label = { Text(kind.label) }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    OutlinedTextField(
+                        value = schoolYearInput,
+                        onValueChange = { schoolYearInput = it },
+                        label = { Text("Schuljahr (z.B. 2027/28)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                    ) {
+                        OutlinedTextField(
+                            value = startInput,
+                            onValueChange = {
+                                startInput = it
+                                holidayError = null
+                            },
+                            label = { Text("Start (JJJJ-MM-TT)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = endInput,
+                            onValueChange = {
+                                endInput = it
+                                holidayError = null
+                            },
+                            label = { Text("Ende (JJJJ-MM-TT)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (holidayError != null) {
+                        Text(
+                            text = holidayError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = AppSpacing.xxs)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.sm))
+
+                    Button(
+                        onClick = {
+                            try {
+                                val start = java.time.LocalDate.parse(startInput.trim())
+                                val end = java.time.LocalDate.parse(endInput.trim())
+                                val sy = schoolYearInput.trim()
+                                if (sy.isEmpty()) {
+                                    holidayError = "Bitte Schuljahr angeben"
+                                } else if (end.isBefore(start)) {
+                                    holidayError = "Enddatum darf nicht vor Startdatum liegen"
+                                } else {
+                                    val updated = (holidays + HolidayPeriod(sy, selectedKind, start, end))
+                                        .sortedBy { it.start }
+                                    onHolidaysChange(updated)
+                                    startInput = ""
+                                    endInput = ""
+                                    holidayError = null
+                                }
+                            } catch (_: Exception) {
+                                holidayError = "Ungültiges Datum (Format: JJJJ-MM-TT)"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AppRadius.md)
+                    ) {
+                        Text("Ferienzeit speichern")
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.lg))
+
+                    val grouped = holidays.groupBy { it.schoolYear }
+                    grouped.forEach { (sy, list) ->
+                        Text(
+                            text = "SCHULJAHR $sy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = AppSpacing.xs)
+                        )
+                        list.forEach { period ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = AppSpacing.xxs),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = period.kind.label,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = "${period.start} bis ${period.end}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        onHolidaysChange(holidays.filterNot { it == period })
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "${period.kind.label} entfernen"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.md))
+
+                    OutlinedButton(
+                        onClick = onResetHolidays,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AppRadius.md)
+                    ) {
+                        Text("Standard-Ferien wiederherstellen")
                     }
                 } else {
                     // ── Separate Debug Menu ──

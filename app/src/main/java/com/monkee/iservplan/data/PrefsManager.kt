@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.monkee.iservplan.model.CourseSuggestion
 import com.monkee.iservplan.model.Lesson
+import com.monkee.iservplan.model.WednesdayAbConfig
 
 /**
  * Manages user preferences: saved courses, settings, and discovered courses from IServ.
@@ -124,6 +125,36 @@ class PrefsManager(context: Context) {
         get() = prefs.getString(KEY_ISERV_URL, DEFAULT_ISERV_URL) ?: DEFAULT_ISERV_URL
         set(value) = prefs.edit().putString(KEY_ISERV_URL, value).apply()
 
+    // ── A/B-Week & Holiday Calendar ──────────────────────────────────────
+
+    var wednesdayAbConfig: WednesdayAbConfig
+        get() = WednesdayAbConfig(
+            enabled = prefs.getBoolean(KEY_WED_AB_ENABLED, false),
+            weekACourse = prefs.getString(KEY_WED_AB_WEEK_A, "") ?: "",
+            weekBCourse = prefs.getString(KEY_WED_AB_WEEK_B, "") ?: ""
+        )
+        set(value) {
+            prefs.edit()
+                .putBoolean(KEY_WED_AB_ENABLED, value.enabled)
+                .putString(KEY_WED_AB_WEEK_A, value.weekACourse.trim())
+                .putString(KEY_WED_AB_WEEK_B, value.weekBCourse.trim())
+                .apply()
+        }
+
+    var holidays: List<HolidayPeriod>
+        get() {
+            val raw = prefs.getString(KEY_HOLIDAYS_JSON, null) ?: return AbWeekCalendar.DEFAULT_HOLIDAYS
+            val parsed = AbWeekCalendar.parseHolidaysJson(raw)
+            return if (parsed.isEmpty()) AbWeekCalendar.DEFAULT_HOLIDAYS else parsed
+        }
+        set(value) {
+            prefs.edit().putString(KEY_HOLIDAYS_JSON, AbWeekCalendar.holidaysToJson(value)).apply()
+        }
+
+    fun resetHolidaysToDefault() {
+        prefs.edit().remove(KEY_HOLIDAYS_JSON).apply()
+    }
+
     // ── Smart School Alarm & Cached Plan ─────────────────────────────────
 
     var alarmEnabled: Boolean
@@ -202,6 +233,10 @@ class PrefsManager(context: Context) {
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
         private const val KEY_REDDIT_MEMES_ENABLED = "reddit_memes_enabled"
         private const val KEY_MEME_SUBREDDITS = "meme_subreddits"
+        private const val KEY_WED_AB_ENABLED = "wednesday_ab_enabled"
+        private const val KEY_WED_AB_WEEK_A = "wednesday_ab_week_a"
+        private const val KEY_WED_AB_WEEK_B = "wednesday_ab_week_b"
+        private const val KEY_HOLIDAYS_JSON = "school_holidays_json"
 
         const val DEFAULT_ISERV_URL = "https://amgsnet.de"
         const val DEFAULT_ALARM_LEAD_MINUTES = 90

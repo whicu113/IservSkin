@@ -283,4 +283,146 @@ class PlanParserAndInjectorTest {
             .atZone(zone).toInstant().toEpochMilli()
         assertEquals(expectedCancel2, lunchBreak?.cancelEpochMillis)
     }
+
+    @Test
+    fun `ab week calendar resets to A after every holiday and alternates across year boundaries`() {
+        val holidays = com.monkee.iservplan.data.AbWeekCalendar.DEFAULT_HOLIDAYS
+
+        // 1 & 2: Start of 2026/27 after Sommerferien (2026-09-14) = A, then B, then A
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 9, 16), holidays)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 9, 23), holidays)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 9, 30), holidays)
+        )
+
+        // 3: Before Herbstferien 2026 (2026-10-21) = B -> during Herbstferien = Holiday -> after (2026-11-04) = A
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 10, 21), holidays)
+        )
+        assertTrue(com.monkee.iservplan.data.AbWeekCalendar.isHoliday(java.time.LocalDate.of(2026, 10, 28), holidays))
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 11, 4), holidays)
+        )
+
+        // 4: Before Weihnachtsferien 2026/27 (2026-12-21, week 7 after Herbstferien) = B -> after (2027-01-13) = A!
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 12, 21), holidays)
+        )
+        assertTrue(com.monkee.iservplan.data.AbWeekCalendar.isHoliday(java.time.LocalDate.of(2026, 12, 31), holidays))
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 1, 13), holidays)
+        )
+
+        // 5: Before Osterferien 2027 (2027-03-17) -> after Osterferien (2027-04-07) = A!
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 4, 7), holidays)
+        )
+        // Before Pfingstferien 2027 (2027-05-12) = B -> after Pfingstferien (2027-06-02) = A!
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 5, 12), holidays)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 6, 2), holidays)
+        )
+
+        // 6: New school year 2027/28 after Sommerferien 2027 (ends 2027-09-11) -> 2027-09-15 = A, 2027-09-22 = B
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 9, 15), holidays)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 9, 22), holidays)
+        )
+
+        // 7: Year boundary inside a continuous period without holiday (custom period check)
+        val noDecHoliday = listOf(
+            com.monkee.iservplan.data.HolidayPeriod(
+                "2026/27",
+                com.monkee.iservplan.data.HolidayKind.HERBST,
+                java.time.LocalDate.of(2026, 12, 14),
+                java.time.LocalDate.of(2026, 12, 18)
+            )
+        )
+        // 2026-12-21 = A, 2026-12-28 = B, 2027-01-04 = A (crosses Dec 31 -> Jan 1 cleanly)
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 12, 23), noDecHoliday)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.B,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2026, 12, 30), noDecHoliday)
+        )
+        assertEquals(
+            com.monkee.iservplan.data.SchoolWeekType.A,
+            com.monkee.iservplan.data.AbWeekCalendar.getWeekType(java.time.LocalDate.of(2027, 1, 6), noDecHoliday)
+        )
+    }
+
+    @Test
+    fun `wednesday AB filter handles dual courses, no-class option, holidays, and wake alarm`() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val holidays = com.monkee.iservplan.data.AbWeekCalendar.DEFAULT_HOLIDAYS
+        val lessons = listOf(
+            com.monkee.iservplan.model.Lesson("Mittwoch", "01 07:55 08:40", "ek", "ek", "", "1.10", LessonStatus.NORMAL),
+            com.monkee.iservplan.model.Lesson("Mittwoch", "02 08:45 09:30", "ek", "ek", "", "1.10", LessonStatus.NORMAL),
+            com.monkee.iservplan.model.Lesson("Mittwoch", "03 09:45 10:30", "M3", "M3", "", "2.05", LessonStatus.NORMAL)
+        )
+        // Student has "ek" in A-week and NO class ("") in B-week
+        val config = com.monkee.iservplan.model.WednesdayAbConfig(
+            enabled = true,
+            weekACourse = "ek",
+            weekBCourse = ""
+        )
+
+        // 2026-11-04 is Wednesday in A-week (first week after Herbstferien) -> wake at 06:25 for ek (07:55)
+        val wedA = PlanParser.calculateNextWakeAlarm(
+            lessons = lessons,
+            leadMinutes = 90,
+            now = java.time.LocalDateTime.of(2026, 11, 4, 5, 0),
+            zoneId = zone,
+            wednesdayAbConfig = config,
+            holidays = holidays
+        )
+        assertEquals("06:25", wedA?.wakeTimeText)
+        assertEquals("ek", wedA?.firstCourse)
+
+        // 2026-11-11 is Wednesday in B-week -> no class in 1./2. period -> wake at 08:15 for M3 (09:45)!
+        val wedB = PlanParser.calculateNextWakeAlarm(
+            lessons = lessons,
+            leadMinutes = 90,
+            now = java.time.LocalDateTime.of(2026, 11, 11, 5, 0),
+            zoneId = zone,
+            wednesdayAbConfig = config,
+            holidays = holidays
+        )
+        assertEquals("08:15", wedB?.wakeTimeText)
+        assertEquals("M3", wedB?.firstCourse)
+
+        // During Herbstferien (2026-10-27 Tuesday): skips Wed/Thu/Fri of holidays, wakes Monday 2026-11-02 (or Wed 2026-11-04 in this Wed-only fixture)!
+        val duringHoliday = PlanParser.calculateNextWakeAlarm(
+            lessons = lessons,
+            leadMinutes = 90,
+            now = java.time.LocalDateTime.of(2026, 10, 27, 8, 0),
+            zoneId = zone,
+            wednesdayAbConfig = config,
+            holidays = holidays
+        )
+        assertEquals(java.time.LocalDate.of(2026, 11, 4), duringHoliday?.wakeDateTime?.toLocalDate())
+        assertEquals("ek", duringHoliday?.firstCourse)
+    }
 }

@@ -3,6 +3,7 @@ package com.monkee.iservplan.data
 import com.monkee.iservplan.model.CourseSuggestion
 import com.monkee.iservplan.model.Lesson
 import com.monkee.iservplan.model.LessonStatus
+import com.monkee.iservplan.model.WednesdayAbConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.DayOfWeek
@@ -214,23 +215,107 @@ object PlanParser {
     }
 
     /**
+     * Returns true if [lesson] is on Mittwoch in period 1 or 2 (or 1–2 block).
+     */
+    fun isWednesdayFirstOrSecondPeriod(lesson: Lesson): Boolean {
+        if (!lesson.day.trim().startsWith("Mittwoch", ignoreCase = true)) return false
+        val withoutTimes = TIME_REGEX.replace(lesson.period.trim(), " ")
+        val firstNum = PERIOD_NUM_REGEX.findAll(withoutTimes)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .filter { it in 1..14 }
+            .firstOrNull()
+        return firstNum == 1 || firstNum == 2
+    }
+
+    /**
+     * Case-strict match between a lesson's course string and a selected Wednesday A/B course.
+     */
+    fun courseMatchesAbSelection(lessonCourse: String, selectedCourse: String): Boolean {
+        val cleanLesson = lessonCourse.trim()
+        val targetSubject = selectedCourse.substringBefore(" (").trim()
+        if (cleanLesson.isEmpty() || targetSubject.isEmpty()) return false
+        return cleanLesson == targetSubject ||
+            cleanLesson.replace(" ", "") == targetSubject.replace(" ", "")
+    }
+
+    /**
+     * Filters [lessons] for [date] using [AbWeekCalendar] and [config]:
+     * - Returns empty list during official school holidays.
+     * - When [config.enabled] is true, filters Mittwoch periods 1 & 2 to the A- or B-week course
+     *   (or removes them if the student has "Kein Unterricht" in that week).
+     */
+    fun applyWednesdayAbFilter(
+        lessons: List<Lesson>,
+        date: LocalDate,
+        config: WednesdayAbConfig,
+        holidays: List<HolidayPeriod> = AbWeekCalendar.DEFAULT_HOLIDAYS
+    ): List<Lesson> {
+        if (AbWeekCalendar.isHoliday(date, holidays)) return emptyList()
+        if (!config.enabled) return lessons
+
+        val weekType = AbWeekCalendar.getWeekType(date, holidays)
+        val allowedCourse = if (weekType == SchoolWeekType.A) config.weekACourse else config.weekBCourse
+
+        return lessons.filter { lesson ->
+            if (!isWednesdayFirstOrSecondPeriod(lesson)) {
+                true
+            } else {
+                allowedCourse.isNotBlank() && courseMatchesAbSelection(lesson.course, allowedCourse)
+            }
+        }
+    }
+
+    /**
+     * Resolves the calendar [LocalDate] for the Mittwoch shown in the current plan.
+     */
+    fun resolveWednesdayDateForPlan(
+        planDate: String = "",
+        today: LocalDate = LocalDate.now()
+    ): LocalDate {
+        val fullDateMatch = Regex("""(\d{2})\.(\d{2})\.(\d{4})""").find(planDate)
+        if (fullDateMatch != null) {
+            val d = fullDateMatch.groupValues[1].toIntOrNull()
+            val m = fullDateMatch.groupValues[2].toIntOrNull()
+            val y = fullDateMatch.groupValues[3].toIntOrNull()
+            if (d != null && m != null && y != null) {
+                try {
+                    val anchor = LocalDate.of(y, m, d)
+                    return anchor.with(java.time.temporal.TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+                        .plusDays(2)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val base = if (today.dayOfWeek == DayOfWeek.SATURDAY || today.dayOfWeek == DayOfWeek.SUNDAY) {
+            today.with(java.time.temporal.TemporalAdjusters.next(DayOfWeek.MONDAY))
+        } else {
+            today.with(java.time.temporal.TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        }
+        return base.plusDays(2)
+    }
+
+    /**
      * Calculates the next future wake-up alarm time based on extracted lessons and desired lead time
-     * (e.g. 90 minutes before first active lesson). Automatically skips fully cancelled days and weekends.
+     * (e.g. 90 minutes before first active lesson). Automatically skips holidays, fully cancelled days, and weekends,
+     * and applies Wednesday A/B filtering.
      */
     fun calculateNextWakeAlarm(
         lessons: List<Lesson>,
         leadMinutes: Int,
         now: LocalDateTime = LocalDateTime.now(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        wednesdayAbConfig: WednesdayAbConfig = WednesdayAbConfig(),
+        holidays: List<HolidayPeriod> = AbWeekCalendar.DEFAULT_HOLIDAYS
     ): WakeAlarmPlan? {
         if (lessons.isEmpty()) return null
         val safeLead = leadMinutes.coerceIn(0, 300)
         val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
         val shortDateFmt = DateTimeFormatter.ofPattern("dd.MM")
 
-        for (offset in 0..7) {
+        for (offset in 0..21) {
             val date = now.toLocalDate().plusDays(offset.toLong())
             if (date.dayOfWeek == DayOfWeek.SUNDAY) continue
+            if (AbWeekCalendar.isHoliday(date, holidays)) continue
 
             val germanDay = when (date.dayOfWeek) {
                 DayOfWeek.MONDAY -> "Montag"
@@ -249,12 +334,13 @@ object PlanParser {
             }
 
             val shortDate = date.format(shortDateFmt)
-            val dayLessons = lessons.filter { lesson ->
+            val rawDayLessons = lessons.filter { lesson ->
                 val d = lesson.day.trim()
                 d.equals(germanDay, ignoreCase = true) ||
                     d.startsWith(germanDay, ignoreCase = true) ||
                     d.contains(shortDate)
             }
+            val dayLessons = applyWednesdayAbFilter(rawDayLessons, date, wednesdayAbConfig, holidays)
             if (dayLessons.isEmpty()) continue
 
             val summary = summarizeDayStart(dayLessons) ?: continue
@@ -331,15 +417,18 @@ object PlanParser {
     fun calculateNextBreakNotification(
         lessons: List<Lesson>,
         now: LocalDateTime = LocalDateTime.now(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        wednesdayAbConfig: WednesdayAbConfig = WednesdayAbConfig(),
+        holidays: List<HolidayPeriod> = AbWeekCalendar.DEFAULT_HOLIDAYS
     ): BreakReminderPlan? {
         if (lessons.isEmpty()) return null
         val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
         val shortDateFmt = DateTimeFormatter.ofPattern("dd.MM")
 
-        for (offset in 0..7) {
+        for (offset in 0..21) {
             val date = now.toLocalDate().plusDays(offset.toLong())
             if (date.dayOfWeek == DayOfWeek.SUNDAY) continue
+            if (AbWeekCalendar.isHoliday(date, holidays)) continue
 
             val germanDay = when (date.dayOfWeek) {
                 DayOfWeek.MONDAY -> "Montag"
@@ -358,7 +447,7 @@ object PlanParser {
             }
 
             val shortDate = date.format(shortDateFmt)
-            val activeDayLessons = lessons
+            val rawActiveDayLessons = lessons
                 .filter { lesson ->
                     val d = lesson.day.trim()
                     lesson.status != LessonStatus.CANCELLED && (
@@ -367,6 +456,7 @@ object PlanParser {
                             d.contains(shortDate)
                         )
                 }
+            val activeDayLessons = applyWednesdayAbFilter(rawActiveDayLessons, date, wednesdayAbConfig, holidays)
                 .map { it to resolvePeriodTime(it.period) }
                 .filter { it.second.startTime.isNotBlank() }
                 .sortedBy { it.second.sortMinutes }

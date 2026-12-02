@@ -43,3 +43,14 @@ data class CourseSuggestion(
     val rooms: String = "",      // e.g. "SH1, SH2"
     val isLeistungsfach: Boolean = false
 )
+
+/**
+ * Mapping for Wednesday periods 1 & 2 which alternate between A-week and B-week.
+ * An empty string means the student has no class ("Kein Unterricht") in that week.
+ * When [enabled] is false, no A/B filtering is applied on Wednesday.
+ */
+data class WednesdayAbConfig(
+    val enabled: Boolean = false,
+    val weekACourse: String = "",
+    val weekBCourse: String = ""
+)
