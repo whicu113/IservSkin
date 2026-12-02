@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -48,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,9 +111,17 @@ fun MainScreen(
     var hasAutoNavigated by remember { mutableStateOf(false) }
     var autoNavPending by remember { mutableStateOf(false) }
 
+    var redditMemesEnabled by remember { mutableStateOf(prefsManager.redditMemesEnabled) }
+    var memeSubreddits by remember { mutableStateOf(prefsManager.memeSubreddits) }
+
     // View mode: VIEW_MODE_NATIVE (default) = Mein Plan, VIEW_MODE_WEB = IServ, VIEW_MODE_FEED = Feed
     var viewMode by remember { mutableIntStateOf(VIEW_MODE_NATIVE) }
-    val feedState = remember { DoomscrollFeedState() }
+    val feedState = remember {
+        DoomscrollFeedState(
+            initialRedditMemesEnabled = redditMemesEnabled,
+            initialSubreddits = memeSubreddits
+        )
+    }
     val feedListState = rememberLazyListState()
 
     // Live counts, extracted date & lessons from JavaScript
@@ -870,10 +881,16 @@ fun MainScreen(
             }
         }
 
+        LaunchedEffect(redditMemesEnabled, memeSubreddits) {
+            feedState.updateFeedConfig(scope, redditMemesEnabled, memeSubreddits)
+        }
+
         SettingsSheet(
             darkMode = darkMode,
             hideNav = hideNav,
             autoNav = autoNav,
+            redditMemesEnabled = redditMemesEnabled,
+            memeSubreddits = memeSubreddits,
             alarmEnabled = alarmEnabled,
             alarmLeadMinutes = alarmLeadMinutes,
             eveningNoticeEnabled = eveningNoticeEnabled,
@@ -900,6 +917,21 @@ fun MainScreen(
             onAutoNavChange = {
                 autoNav = it
                 prefsManager.autoNavigateToPlan = it
+            },
+            onRedditMemesToggle = { enabled ->
+                redditMemesEnabled = enabled
+                prefsManager.redditMemesEnabled = enabled
+            },
+            onAddSubreddit = { raw ->
+                val added = prefsManager.addMemeSubreddit(raw)
+                if (added) {
+                    memeSubreddits = prefsManager.memeSubreddits
+                }
+                added
+            },
+            onRemoveSubreddit = { sub ->
+                prefsManager.removeMemeSubreddit(sub)
+                memeSubreddits = prefsManager.memeSubreddits
             },
             onAlarmToggle = { enable ->
                 if (enable) {
@@ -1577,12 +1609,14 @@ private fun NativeLessonCard(lesson: Lesson) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsSheet(
     darkMode: Boolean,
     hideNav: Boolean,
     autoNav: Boolean,
+    redditMemesEnabled: Boolean,
+    memeSubreddits: List<String>,
     alarmEnabled: Boolean,
     alarmLeadMinutes: Int,
     eveningNoticeEnabled: Boolean,
@@ -1599,6 +1633,9 @@ private fun SettingsSheet(
     onDarkModeChange: (Boolean) -> Unit,
     onHideNavChange: (Boolean) -> Unit,
     onAutoNavChange: (Boolean) -> Unit,
+    onRedditMemesToggle: (Boolean) -> Unit,
+    onAddSubreddit: (String) -> Boolean,
+    onRemoveSubreddit: (String) -> Unit,
     onAlarmToggle: (Boolean) -> Unit,
     onAlarmLeadChange: (Int) -> Unit,
     onEveningNoticeChange: (Boolean, Int) -> Unit,
@@ -2028,11 +2065,11 @@ private fun SettingsSheet(
                         Spacer(modifier = Modifier.width(AppSpacing.md))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Debug-Menü",
+                                text = "Developer Options",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Test-Wecker, Test-Benachrichtigungen & Diagnose",
+                                text = "Feed-Quellen, Test-Wecker & Diagnose",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2073,15 +2110,104 @@ private fun SettingsSheet(
                         Spacer(modifier = Modifier.width(AppSpacing.md))
                         Column {
                             Text(
-                                text = "Debug-Menü",
+                                text = "Developer Options",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Wecker- & Pausen-Tests sowie Systemstatus",
+                                text = "Feed-Optionen, Wecker-Tests & Systemstatus",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.lg))
+
+                    Text(
+                        text = "FEED & REDDIT MEMES",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    AppSettingsToggleRow(
+                        icon = Icons.Rounded.DynamicFeed,
+                        title = "Reddit-Memes im Feed",
+                        subtitle = "Mischt Bilder aus deinen Subreddits in den Wikipedia-Feed",
+                        checked = redditMemesEnabled,
+                        onCheckedChange = onRedditMemesToggle
+                    )
+
+                    Spacer(modifier = Modifier.height(AppSpacing.xs))
+
+                    var subredditInput by remember { mutableStateOf("") }
+                    var subredditError by remember { mutableStateOf(false) }
+
+                    val submitSubreddit = {
+                        if (onAddSubreddit(subredditInput)) {
+                            subredditInput = ""
+                            subredditError = false
+                        } else if (subredditInput.isNotBlank()) {
+                            subredditError = true
+                        }
+                    }
+
+                    if (memeSubreddits.isNotEmpty()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                        ) {
+                            memeSubreddits.forEach { sub ->
+                                InputChip(
+                                    selected = redditMemesEnabled,
+                                    onClick = { onRemoveSubreddit(sub) },
+                                    label = { Text("r/$sub") },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "r/$sub entfernen",
+                                            modifier = Modifier.size(AppSizes.iconSmall)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(AppSpacing.xs))
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)
+                    ) {
+                        OutlinedTextField(
+                            value = subredditInput,
+                            onValueChange = {
+                                subredditInput = it
+                                subredditError = false
+                            },
+                            placeholder = { Text("Subreddit (z.B. dankmemes)") },
+                            singleLine = true,
+                            isError = subredditError,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submitSubreddit() }),
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalIconButton(onClick = submitSubreddit) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Subreddit hinzufügen"
+                            )
+                        }
+                    }
+                    if (subredditError) {
+                        Text(
+                            text = "Ungültiger oder bereits vorhandener Subreddit-Name",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = AppSpacing.xxs)
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(AppSpacing.lg))

@@ -90,6 +90,34 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_NAV, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_NAV, value).apply()
 
+    // ── Developer Options: Reddit memes in Feed ──────────────────────────
+
+    var redditMemesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_REDDIT_MEMES_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_REDDIT_MEMES_ENABLED, value).apply()
+
+    var memeSubreddits: List<String>
+        get() {
+            val raw = prefs.getString(KEY_MEME_SUBREDDITS, null) ?: return DEFAULT_MEME_SUBREDDITS
+            return raw.split(";;").map { it.trim() }.filter { it.isNotBlank() }
+        }
+        set(value) {
+            prefs.edit().putString(KEY_MEME_SUBREDDITS, value.joinToString(";;")).apply()
+        }
+
+    fun addMemeSubreddit(input: String): Boolean {
+        val cleaned = normalizeSubreddit(input)
+        if (cleaned.isEmpty()) return false
+        val current = memeSubreddits
+        if (current.any { it.equals(cleaned, ignoreCase = true) }) return false
+        memeSubreddits = current + cleaned
+        return true
+    }
+
+    fun removeMemeSubreddit(subreddit: String) {
+        memeSubreddits = memeSubreddits.filterNot { it.equals(subreddit, ignoreCase = true) }
+    }
+
     // ── IServ URL ────────────────────────────────────────────────────────
 
     var iservBaseUrl: String
@@ -172,10 +200,27 @@ class PrefsManager(context: Context) {
         private const val KEY_LAST_BG_SYNC_STATUS = "last_bg_sync_status"
         private const val KEY_CACHED_LESSONS = "cached_weekly_lessons"
         private const val KEY_CACHED_PLAN_DATE = "cached_plan_date"
+        private const val KEY_REDDIT_MEMES_ENABLED = "reddit_memes_enabled"
+        private const val KEY_MEME_SUBREDDITS = "meme_subreddits"
 
         const val DEFAULT_ISERV_URL = "https://amgsnet.de"
         const val DEFAULT_ALARM_LEAD_MINUTES = 90
         const val DEFAULT_EVENING_HOUR = 22
         const val DEFAULT_EVENING_MINUTE = 0
+        val DEFAULT_MEME_SUBREDDITS = listOf("wholesomememes", "memes")
+
+        fun normalizeSubreddit(raw: String): String {
+            val trimmed = raw.trim()
+                .removePrefix("https://www.reddit.com/r/")
+                .removePrefix("https://reddit.com/r/")
+                .removePrefix("https://old.reddit.com/r/")
+                .removePrefix("/r/")
+                .removePrefix("r/")
+                .removePrefix("R/")
+                .substringBefore('/')
+                .substringBefore('?')
+                .trim()
+            return if (trimmed.matches(Regex("[A-Za-z0-9_]{2,21}"))) trimmed else ""
+        }
     }
 }

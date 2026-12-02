@@ -2,6 +2,7 @@ package com.monkee.iservplan.ui.screens
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.util.LruCache
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
@@ -65,6 +66,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,17 +77,32 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 // ─────────────────────────────────────────────────────────────
-//  Doomscroll-Feed: endloser Strom aus zufälligen Wikipedia-Artikeln.
-//  Nutzt die MediaWiki Action-API als einzelne Batch-Anfrage (15 Artikel
-//  pro Request statt 8 parallelen REST-Calls -> kein HTTP-429-Rate-Limit).
+//  Doomscroll-Feed: endloser Strom aus zufälligen Wikipedia-Artikeln
+//  und Reddit-Memes (r/wholesomememes, r/memes, nur Bilder, kein NSFW/Spoiler).
+//  Wikipedia nutzt die MediaWiki Action-API als einzelne Batch-Anfrage (15 Artikel
+//  pro Request statt paralleler REST-Calls -> kein HTTP-429-Rate-Limit).
 // ─────────────────────────────────────────────────────────────
+
+// Zusätzlicher Titel-Filter (r/memes ist lockerer moderiert als r/wholesomememes).
+private val BLOCKED_WORDS = listOf(
+    "nsfw", "porn", "sex", "nude", "naked", "fuck", "shit", "bitch", "dick", "cock",
+    "pussy", "cum", "rape", "nazi", "hitler", "suicide", "kys", "slut", "whore",
+    "nigg", "fag", "retard"
+)
+
+internal enum class FeedSource(val label: String, val openLabel: String) {
+    WIKIPEDIA("Wikipedia", "Artikel öffnen"),
+    REDDIT("Reddit", "Auf Reddit öffnen")
+}
 
 internal data class FeedItem(
     val id: Long,
     val title: String,
     val extract: String,
     val url: String,
-    val thumbUrl: String?
+    val thumbUrl: String?,
+    val source: FeedSource = FeedSource.WIKIPEDIA,
+    val subreddit: String? = null
 )
 
 private const val WIKI_BATCH_URL =
@@ -95,6 +114,9 @@ private const val WIKI_BATCH_URL =
         "&inprop=url&ppprop=disambiguation"
 
 private const val USER_AGENT = "IservPlanAndroid/1.0 (https://github.com/whicu113/IservSkin)"
+private const val REDDIT_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val MEMES_PER_BATCH = 5
 
 private fun ensureHttpsUrl(raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -171,7 +193,191 @@ private suspend fun fetchArticleBatch(): BatchFetchResult = withContext(Dispatch
     }
 }
 
-internal class DoomscrollFeedState {
+private class MemePage(val items: List<FeedItem>, val after: String?)
+
+private class MemeSource(val subreddit: String) {
+    val queue = ArrayDeque<FeedItem>()
+    var after: String? = null
+    var exhausted = false
+
+    fun reset() {
+        queue.clear()
+        after = null
+        exhausted = false
+    }
+}
+
+private fun isStaticImageUrl(url: String): Boolean {
+    val lower = url.substringBefore('?').lowercase()
+    return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+}
+
+private fun isAllowedTitle(title: String): Boolean {
+    if (title.isEmpty()) return false
+    val lowerTitle = title.lowercase()
+    return BLOCKED_WORDS.none { lowerTitle.contains(it) }
+}
+
+private fun parseMeme(post: JSONObject, subreddit: String): FeedItem? {
+    if (post.optBoolean("over_18") || post.optBoolean("spoiler") ||
+        post.optBoolean("stickied") || post.optBoolean("quarantine")
+    ) return null
+
+    val url = ensureHttpsUrl(post.optString("url")) ?: return null
+    if (!isStaticImageUrl(url)) return null
+
+    val id = post.optString("id").toLongOrNull(36) ?: return null
+    val title = post.optString("title").trim()
+    if (!isAllowedTitle(title)) return null
+
+    val permalink = ensureHttpsUrl("https://www.reddit.com" + post.optString("permalink")) ?: return null
+
+    var imageUrl = url
+    val resolutions = post.optJSONObject("preview")
+        ?.optJSONArray("images")?.optJSONObject(0)
+        ?.optJSONArray("resolutions")
+    if (resolutions != null) {
+        for (i in 0 until resolutions.length()) {
+            val r = resolutions.optJSONObject(i) ?: continue
+            if (r.optInt("width") <= 1080) {
+                ensureHttpsUrl(r.optString("url"))?.let { imageUrl = it }
+            }
+        }
+    }
+
+    return FeedItem(
+        id = -id,
+        title = title,
+        extract = "",
+        url = permalink,
+        thumbUrl = imageUrl,
+        source = FeedSource.REDDIT,
+        subreddit = subreddit
+    )
+}
+
+private fun parseMemeApiItem(post: JSONObject, fallbackSubreddit: String): FeedItem? {
+    if (post.optBoolean("nsfw") || post.optBoolean("spoiler")) return null
+
+    val url = ensureHttpsUrl(post.optString("url")) ?: return null
+    if (!isStaticImageUrl(url)) return null
+
+    val postLink = ensureHttpsUrl(post.optString("postLink")) ?: return null
+    val rawId = postLink.substringAfterLast('/').substringBefore('?')
+    val id = rawId.toLongOrNull(36) ?: return null
+
+    val title = post.optString("title").trim()
+    if (!isAllowedTitle(title)) return null
+
+    var imageUrl = url
+    val previews = post.optJSONArray("preview")
+    if (previews != null && previews.length() > 0) {
+        ensureHttpsUrl(previews.optString(previews.length() - 1))?.let { imageUrl = it }
+    }
+
+    val sub = post.optString("subreddit").ifBlank { fallbackSubreddit }
+    return FeedItem(
+        id = -id,
+        title = title,
+        extract = "",
+        url = postLink,
+        thumbUrl = imageUrl,
+        source = FeedSource.REDDIT,
+        subreddit = sub
+    )
+}
+
+private suspend fun fetchMemeApiFallback(subreddit: String): MemePage? = withContext(Dispatchers.IO) {
+    var conn: HttpURLConnection? = null
+    try {
+        val endpoint = "https://meme-api.com/gimme/$subreddit/15"
+        conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        val code = conn.responseCode
+        if (code != HttpURLConnection.HTTP_OK) {
+            Log.w("DoomscrollFeed", "meme-api r/$subreddit HTTP $code")
+            return@withContext null
+        }
+        val root = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val memes = root.optJSONArray("memes") ?: return@withContext null
+        val items = ArrayList<FeedItem>(memes.length())
+        for (i in 0 until memes.length()) {
+            val post = memes.optJSONObject(i) ?: continue
+            parseMemeApiItem(post, subreddit)?.let { items.add(it) }
+        }
+        Log.d("DoomscrollFeed", "meme-api r/$subreddit loaded ${items.size} memes")
+        // meme-api returns random/hot samples without cursor, so keep after = null without exhausting
+        MemePage(items, "meme-api")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w("DoomscrollFeed", "meme-api r/$subreddit failed: ${e.message}")
+        null
+    } finally {
+        conn?.disconnect()
+    }
+}
+
+private suspend fun fetchMemePage(subreddit: String, after: String?): MemePage? = withContext(Dispatchers.IO) {
+    if (after == "meme-api") return@withContext fetchMemeApiFallback(subreddit)
+    var conn: HttpURLConnection? = null
+    try {
+        val afterParam = if (after != null) "&after=$after" else ""
+        val endpoint = "https://old.reddit.com/r/$subreddit/hot.json?limit=30&raw_json=1$afterParam"
+        conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", REDDIT_USER_AGENT)
+        }
+        val code = conn.responseCode
+        if (code != HttpURLConnection.HTTP_OK) {
+            Log.w("DoomscrollFeed", "Reddit r/$subreddit HTTP $code, trying fallback")
+            return@withContext fetchMemeApiFallback(subreddit)
+        }
+
+        val data = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            .getJSONObject("data")
+        val children = data.getJSONArray("children")
+        val items = ArrayList<FeedItem>(children.length())
+        for (i in 0 until children.length()) {
+            val post = children.getJSONObject(i).optJSONObject("data") ?: continue
+            parseMeme(post, subreddit)?.let { items.add(it) }
+        }
+        Log.d("DoomscrollFeed", "Reddit r/$subreddit loaded ${items.size} memes from ${children.length()} posts")
+        val nextAfter = if (data.isNull("after")) null else data.optString("after").takeIf { it.isNotBlank() }
+        MemePage(items, nextAfter)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w("DoomscrollFeed", "Reddit r/$subreddit failed: ${e.message}, trying fallback")
+        fetchMemeApiFallback(subreddit)
+    } finally {
+        conn?.disconnect()
+    }
+}
+
+private fun interleave(wiki: List<FeedItem>, memes: List<FeedItem>): List<FeedItem> {
+    val out = ArrayList<FeedItem>(wiki.size + memes.size)
+    val m = memes.iterator()
+    wiki.forEachIndexed { i, w ->
+        out.add(w)
+        if (i % 2 == 1 && m.hasNext()) out.add(m.next())
+    }
+    while (m.hasNext()) out.add(m.next())
+    return out
+}
+
+internal class DoomscrollFeedState(
+    initialRedditMemesEnabled: Boolean = false,
+    initialSubreddits: List<String> = emptyList()
+) {
     val items = mutableStateListOf<FeedItem>()
     var loading by mutableStateOf(false)
         private set
@@ -180,7 +386,37 @@ internal class DoomscrollFeedState {
     var errorMessage by mutableStateOf<String?>(null)
         private set
     private val seen = HashSet<Long>()
+    private var redditMemesEnabled = initialRedditMemesEnabled
+    private var configuredSubreddits = initialSubreddits
+    private var memeSources: List<MemeSource> =
+        if (initialRedditMemesEnabled) initialSubreddits.map { MemeSource(it) } else emptyList()
     private var fetchJob: Job? = null
+
+    fun updateFeedConfig(
+        scope: CoroutineScope,
+        enableRedditMemes: Boolean,
+        subreddits: List<String>
+    ) {
+        if (enableRedditMemes == redditMemesEnabled && subreddits == configuredSubreddits) return
+        redditMemesEnabled = enableRedditMemes
+        configuredSubreddits = subreddits
+        memeSources = if (enableRedditMemes) subreddits.map { MemeSource(it) } else emptyList()
+        if (items.isNotEmpty() || failed) {
+            refresh(scope)
+        }
+    }
+
+    private fun drainMemes(): List<FeedItem> {
+        if (!redditMemesEnabled || memeSources.isEmpty()) return emptyList()
+        val memes = ArrayList<FeedItem>(MEMES_PER_BATCH)
+        while (memes.size < MEMES_PER_BATCH && memeSources.any { it.queue.isNotEmpty() }) {
+            for (src in memeSources) {
+                if (memes.size >= MEMES_PER_BATCH) break
+                src.queue.removeFirstOrNull()?.let { memes.add(it) }
+            }
+        }
+        return memes
+    }
 
     fun requestMore(scope: CoroutineScope) {
         if (loading || failed) return
@@ -188,8 +424,23 @@ internal class DoomscrollFeedState {
         errorMessage = null
         fetchJob = scope.launch {
             try {
-                var result = fetchArticleBatch()
-                var fresh = result.items.filter { seen.add(it.id) }
+                val activeSources = if (redditMemesEnabled) memeSources else emptyList()
+                val toFetch = activeSources.filter { it.queue.size < MEMES_PER_BATCH && !it.exhausted }
+                val (wikiResult, memePages) = coroutineScope {
+                    val w = async { fetchArticleBatch() }
+                    val m = toFetch.map { src -> async { src to fetchMemePage(src.subreddit, src.after) } }
+                    w.await() to m.awaitAll()
+                }
+                for ((src, page) in memePages) {
+                    if (page == null) continue
+                    src.queue.addAll(page.items)
+                    src.after = page.after
+                    if (page.after == null) src.exhausted = true
+                }
+
+                var result = wikiResult
+                val memes = drainMemes()
+                var fresh = interleave(result.items, memes).filter { seen.add(it.id) }
                 // One quiet retry after short pause if empty (e.g. brief 429/timeout)
                 if (fresh.isEmpty()) {
                     delay(900L)
@@ -198,7 +449,7 @@ internal class DoomscrollFeedState {
                 }
                 if (fresh.isEmpty()) {
                     failed = true
-                    errorMessage = result.errorHint ?: "Weitere Artikel konnten gerade nicht geladen werden."
+                    errorMessage = result.errorHint ?: "Weitere Inhalte konnten gerade nicht geladen werden."
                 } else {
                     items.addAll(fresh)
                 }
@@ -221,11 +472,16 @@ internal class DoomscrollFeedState {
         errorMessage = null
         items.clear()
         seen.clear()
+        memeSources.forEach { it.reset() }
         requestMore(scope)
     }
 }
 
-private val imageCache = LruCache<String, Bitmap>(32)
+private val imageCache = object : LruCache<String, Bitmap>(
+    (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtLeast(4 * 1024)
+) {
+    override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+}
 
 private fun downloadBitmap(url: String): Bitmap? {
     imageCache.get(url)?.let { if (!it.isRecycled) return it }
@@ -234,6 +490,7 @@ private fun downloadBitmap(url: String): Bitmap? {
         conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8_000
             readTimeout = 8_000
+            instanceFollowRedirects = true
             setRequestProperty("User-Agent", USER_AGENT)
         }
         if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
@@ -253,21 +510,26 @@ private fun downloadBitmap(url: String): Bitmap? {
 }
 
 @Composable
-private fun FeedImage(url: String) {
+private fun FeedImage(url: String, fullImage: Boolean = false) {
     val bitmap by produceState<Bitmap?>(initialValue = imageCache.get(url), key1 = url) {
         if (value == null || value?.isRecycled == true) {
             value = withContext(Dispatchers.IO) { downloadBitmap(url) }
         }
     }
-    // Fixed 180.dp container prevents card height jumps while scrolling
-    Box(
-        modifier = Modifier
+    val validBitmap = bitmap?.takeIf { !it.isRecycled }
+    // Memes enthalten Text -> nie zuschneiden, volle Breite nach Seitenverhältnis;
+    // bis zum Laden (und bei Wikipedia-Thumbnails) feste 180.dp-Höhe gegen Sprünge.
+    val containerModifier = if (fullImage && validBitmap != null) {
+        Modifier.fillMaxWidth()
+    } else {
+        Modifier
             .fillMaxWidth()
             .height(180.dp)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-    ) {
+    }
+    Box(modifier = containerModifier) {
         Crossfade(
-            targetState = bitmap?.takeIf { !it.isRecycled },
+            targetState = validBitmap,
             animationSpec = tween(AppAnim.fastMs),
             label = "feedImg"
         ) { bmp ->
@@ -275,8 +537,8 @@ private fun FeedImage(url: String) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    contentScale = if (fullImage) ContentScale.FillWidth else ContentScale.Crop,
+                    modifier = if (fullImage) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
                 )
             }
         }
@@ -372,7 +634,7 @@ private fun FeedCard(item: FeedItem, onOpen: () -> Unit) {
             .clip(RoundedCornerShape(AppRadius.lg))
             .clickable { expanded = !expanded }
     ) {
-        item.thumbUrl?.let { FeedImage(it) }
+        item.thumbUrl?.let { FeedImage(it, fullImage = item.source == FeedSource.REDDIT) }
 
         Column(modifier = Modifier.padding(AppSpacing.lg)) {
             Text(
@@ -380,24 +642,26 @@ private fun FeedCard(item: FeedItem, onOpen: () -> Unit) {
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
-            Spacer(modifier = Modifier.height(AppSpacing.xs))
-            Text(
-                text = item.extract,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = if (expanded) Int.MAX_VALUE else 5,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (item.extract.isNotBlank()) {
+                Spacer(modifier = Modifier.height(AppSpacing.xs))
+                Text(
+                    text = item.extract,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 5,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(modifier = Modifier.height(AppSpacing.xs))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Wikipedia",
+                    text = item.subreddit?.let { "r/$it" } ?: item.source.label,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
                 TextButton(onClick = onOpen) {
-                    Text("Artikel öffnen")
+                    Text(item.source.openLabel)
                     Spacer(modifier = Modifier.width(AppSpacing.xxs))
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
